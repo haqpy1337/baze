@@ -554,6 +554,15 @@ $JobSettings = {
 # ================================================================= user interface
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
+# Own taskbar identity: without it Windows groups the window under powershell.exe and shows the
+# PowerShell icon. With its own AppUserModelID the taskbar button uses the Baze window icon.
+try {
+  Add-Type -Namespace FsShell -Name AppId -MemberDefinition @'
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+'@
+  [void][FsShell.AppId]::SetCurrentProcessExplicitAppUserModelID('haqpy1337.Baze')
+} catch { }
+
 $Xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -2062,10 +2071,14 @@ foreach ($pair in @(@('logo-mark.png', 'img'), @('Baze.ico', 'icon'))) {
   $lf = Join-Path $AppRoot "assets\$($pair[0])"
   if (Test-Path $lf) {
     try {
-      $bi = New-Object Windows.Media.Imaging.BitmapImage
-      $bi.BeginInit(); $bi.UriSource = New-Object Uri($lf); $bi.CacheOption = 'OnLoad'; $bi.EndInit(); $bi.Freeze()
-      if ($pair[1] -eq 'img') { $ui.LogoImg.Source = $bi; [Windows.Media.RenderOptions]::SetBitmapScalingMode($ui.LogoImg, 'HighQuality') }
-      else { $window.Icon = $bi }
+      if ($pair[1] -eq 'img') {
+        $bi = New-Object Windows.Media.Imaging.BitmapImage
+        $bi.BeginInit(); $bi.UriSource = New-Object Uri($lf); $bi.CacheOption = 'OnLoad'; $bi.EndInit(); $bi.Freeze()
+        $ui.LogoImg.Source = $bi; [Windows.Media.RenderOptions]::SetBitmapScalingMode($ui.LogoImg, 'HighQuality')
+      } else {
+        # BitmapFrame keeps every size in the .ico, so Windows can pick the sharp 16/24/32/48 px one
+        $window.Icon = [Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri($lf)), 'None', 'OnLoad')
+      }
     } catch { }
   }
 }

@@ -1,6 +1,6 @@
 ﻿<#
-  Draws the BΛZE logo (the "B" mark: an open, slanted B with a blue base block) and writes
-  ..\assets\logo.png       (512 px app icon: mark on a dark navy tile)
+  Draws the BΛZE logo (the "B" mark: an open, slanted B with a violet base block) and writes
+  ..\assets\logo.png       (512 px app icon: mark on a dark violet tile)
   ..\assets\logo-mark.png  (512 px mark only, transparent - used in the title bar)
   ..\assets\Baze.ico       (16-256 px, from the app icon)
 
@@ -47,8 +47,8 @@ function Get-MarkGeometry {
   @{ B = $b; Block = $k }
 }
 $Mark = Get-MarkGeometry
-$White = [Windows.Media.LinearGradientBrush]::new((C '#FFFFFF'), (C '#DCE3F7'), 90)
-$Blue  = [Windows.Media.LinearGradientBrush]::new((C '#3A97FF'), (C '#1652F0'), 35)
+$White = [Windows.Media.LinearGradientBrush]::new((C '#FFFFFF'), (C '#E4DCFF'), 90)
+$Blue  = [Windows.Media.LinearGradientBrush]::new((C '#B59CFF'), (C '#6A44F2'), 35)   # violet, matches the app
 
 function Draw-Mark([Windows.Media.DrawingContext]$dc, [double]$px, [double]$fill) {
   # fit the 376 x 341 design box into $fill of the square, centred
@@ -74,9 +74,9 @@ function Render-Icon([int]$px, [bool]$withTile) {
   if ($withTile) {
     $r = 112 * $px / 512.0
     $rect = [Windows.Rect]::new(0, 0, $px, $px)
-    $dc.DrawRoundedRectangle([Windows.Media.LinearGradientBrush]::new((C '#0B1230'), (C '#03050F'), 60), $null, $rect, $r, $r)
-    # soft blue glow from the corners, like the original artwork
-    $glow = [Windows.Media.RadialGradientBrush]::new((C '#5A2E6BFF'), (C '#002E6BFF'))
+    $dc.DrawRoundedRectangle([Windows.Media.LinearGradientBrush]::new((C '#24164A'), (C '#0A0618'), 60), $null, $rect, $r, $r)
+    # soft violet glow from the corner
+    $glow = [Windows.Media.RadialGradientBrush]::new((C '#667B5CFF'), (C '#007B5CFF'))
     $glow.Center = [Windows.Point]::new(1.0, 1.0); $glow.GradientOrigin = $glow.Center; $glow.RadiusX = 0.9; $glow.RadiusY = 0.9
     $dc.DrawRoundedRectangle($glow, $null, $rect, $r, $r)
     Draw-Mark $dc $px $(if ($px -le 24) { 0.74 } else { 0.62 })   # a bit larger at tiny sizes
