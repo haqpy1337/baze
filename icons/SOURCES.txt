@@ -49,3 +49,5 @@ OCCT: https://www.ocbase.com/favicon.ico  (original 256x256)
 ShareX: https://github.com/ShareX.png  (original 256x256)
 Malwarebytes: https://github.com/malwarebytes.png  (original 363x363)
 Rufus: https://github.com/pbatard/rufus/raw/master/res/icons/rufus.ico  (original 256x256)
+CurseForge: Extracted from the official CurseForge 0.220.1 installer (winget package Overwolf.CurseForge), black background made transparent
+MSI Afterburner: Extracted from the official MSI Afterburner 4.6.6 installer (winget package Guru3D.Afterburner)
