@@ -2,7 +2,7 @@
 
 <h1 align="center">BΛZE</h1>
 
-<p align="center">Base setup for a fresh Windows PC &middot; version 0.5</p>
+<p align="center">Base setup for a fresh Windows PC &middot; version 1.0</p>
 
 *Written BΛZE, said and typed "Baze": file names, folders and the repository use the plain spelling.*
 
@@ -10,17 +10,28 @@ Sets up a freshly installed Windows PC: reads the hardware, walks you through th
 installs apps with one click, applies a few sensible Windows settings and removes itself when
 you're done. Every step is shown in the activity bar and written to a log.
 
+## Download
+
+Get `Baze-1.0.zip` from [Releases](https://github.com/haqpy1337/baze/releases), unpack it and run `Baze.exe`.
+The `.sha256` file next to it lets you check the download:
+
+```powershell
+Get-FileHash .\Baze-1.0.zip -Algorithm SHA256
+```
+
 ## Files
 
 | File / folder | What it is |
 |---|---|
-| `Start.cmd` | Starts Baze (asks for administrator rights) |
+| `Baze.exe` | Starts Baze and asks for administrator rights (in the release ZIP, built by `tools\Build-Release.ps1`) |
+| `Start.cmd` | Same as `Baze.exe`, for running Baze straight from the source code |
 | `Baze.ps1` | The app itself (PowerShell + WPF, nothing else to install) |
 | `apps.json` | App list: winget ID, category, logo source, optional logo adjustment |
 | `icons\` | App logos (transparent 128 px PNGs) and `SOURCES.txt` with where each came from |
 | `tools\Update-Icons.ps1` | Downloads the logos again from the sources in `apps.json` |
 | `assets\` | Baze logo (`logo.png`, `logo-mark.png`) and app icon (`Baze.ico`) |
 | `tools\Build-Logo.ps1` | Redraws the Baze logo and icon from code |
+| `tools\Build-Release.ps1` | Builds `Baze.exe` (source in `tools\launcher`) and the release ZIP |
 | `autounattend.xml` | Optional: starts Baze automatically after Windows setup |
 
 ## Pages
@@ -38,7 +49,7 @@ you're done. Every step is shown in the activity bar and written to a log.
 
 ## Usage
 
-**By hand:** copy the `Baze` folder to a USB stick and run `Start.cmd` on the new PC.
+**By hand:** copy the `Baze` folder to a USB stick and run `Baze.exe` on the new PC.
 
 **Automatically after setup:** put the `Baze` folder and `autounattend.xml` in the root of the
 Windows install stick (see the notes inside the XML file if Rufus already created one).
@@ -60,7 +71,9 @@ Logs are kept in `%TEMP%\Baze` while Baze is in use.
   checked against the SHA-256 hash ASUS publishes, and the ASUS installers run visibly so you can
   confirm each step.
 - The glass effect needs Windows 10 or 11; otherwise a solid background is used.
-- Without a code signature Windows may show a SmartScreen warning.
+- `Baze.exe` is not code-signed yet, so Windows may show a SmartScreen warning when it was downloaded
+  from the internet (choose *More info* > *Run anyway*). Started from a USB stick or via `autounattend.xml`,
+  there is no warning. Code signing through the SignPath Foundation is planned.
 - The Riot Client is installed through the official VALORANT package (there is no standalone one in winget).
 
 ## Trademarks

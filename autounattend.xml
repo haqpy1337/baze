@@ -19,7 +19,7 @@
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
           <Description>Copy Baze from the install stick and start it</Description>
-          <CommandLine>cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\Baze\Start.cmd (xcopy /e /i /q /y %d:\Baze C:\ProgramData\Baze\ &amp; start "" C:\ProgramData\Baze\Start.cmd &amp; exit)</CommandLine>
+          <CommandLine>cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\Baze\Baze.exe (xcopy /e /i /q /y %d:\Baze C:\ProgramData\Baze\ &amp; start "" C:\ProgramData\Baze\Baze.exe &amp; exit)</CommandLine>
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>

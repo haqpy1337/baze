@@ -3,3 +3,6 @@ shots/
 *.backup*.ps1
 logo-proposals.png
 *.log
+
+# release build output
+dist/

@@ -1,7 +1,7 @@
 ﻿<#
   Baze - set up a freshly installed Windows PC
 
-  Run:        double-click Start.cmd (asks for administrator rights)
+  Run:        double-click Baze.exe (asks for administrator rights); Start.cmd does the same
   Test mode:  powershell -STA -ExecutionPolicy Bypass -File Baze.ps1 -NoElevate
   Self test:  powershell -STA -ExecutionPolicy Bypass -File Baze.ps1 -SelfTest
 #>
@@ -13,7 +13,7 @@ param(
 if ($Snapshot) { $NoElevate = $true }
 
 $ErrorActionPreference = 'Stop'
-$Version = '0.5'
+$Version = '1.0'
 $AppRoot = $PSScriptRoot
 
 # ---------------------------------------------------------------- admin rights
@@ -38,7 +38,7 @@ try {
 $WorkDir = Join-Path $env:TEMP 'Baze'
 $IconDir = Join-Path $AppRoot 'icons'
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
-$LogFile = Join-Path $WorkDir 'freshstart.log'
+$LogFile = Join-Path $WorkDir 'baze.log'
 [Environment]::CurrentDirectory = $env:TEMP
 
 $script:LogBox = $null
@@ -1298,7 +1298,7 @@ function Show-Drivers($plan) {
       $btn.VerticalAlignment = 'Center'; $btn.Margin = Th 16 0 0 0
       [Windows.Controls.Grid]::SetColumn($btn, 1)
       $btn.IsEnabled = $IsAdmin -and -not $script:DrvRunning
-      if (-not $IsAdmin) { $btn.ToolTip = 'Start Baze with administrator rights (Start.cmd) to install drivers.' }
+      if (-not $IsAdmin) { $btn.ToolTip = 'Start Baze with administrator rights (Baze.exe) to install drivers.' }
       $btn.Tag = @{ Key = $s.Key; Pkg = $p }
       $btn.Add_Click({
         $t = $this.Tag
