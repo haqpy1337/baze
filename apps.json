@@ -25,7 +25,6 @@
   {"Name":"Minecraft Launcher","Id":"Mojang.MinecraftLauncher","Source":"winget","Category":"Gaming","IconUrl":"https://cdn.jsdelivr.net/gh/selfhst/icons/png/minecraft.png"},
   {"Name":"CurseForge","Id":"Overwolf.CurseForge","Source":"winget","Category":"Gaming","IconUrl":""},
   {"Name":"Parsec","Id":"Parsec.Parsec","Source":"winget","Category":"Gaming","IconUrl":"https://github.com/parsec-cloud.png"},
-  {"Name":"MSI Afterburner","Id":"Guru3D.Afterburner","Source":"winget","Category":"Gaming","IconUrl":""},
   {"Name":"Logitech G HUB","Id":"Logitech.GHUB","Source":"winget","Category":"Peripherals","IconUrl":"https://en.wikipedia.org/wiki/Special:FilePath/Logitech_G_logo_icon_white.svg?width=512"},
   {"Name":"Razer Synapse","Id":"RazerInc.RazerInstaller.Synapse4","Source":"winget","Category":"Peripherals","IconUrl":"https://cdn.jsdelivr.net/gh/selfhst/icons/png/razer.png"},
   {"Name":"SteelSeries GG","Id":"SteelSeries.GG","Source":"winget","Category":"Peripherals","IconFx":"light","IconUrl":"https://en.wikipedia.org/wiki/Special:FilePath/Steelseries_logo.svg?width=512"},
@@ -46,6 +45,7 @@
   {"Name":"LibreHardwareMonitor","Id":"LibreHardwareMonitor.LibreHardwareMonitor","Source":"winget","Category":"Tools","IconUrl":"https://github.com/LibreHardwareMonitor.png"},
   {"Name":"CPU-Z","Id":"CPUID.CPU-Z","Source":"winget","Category":"Tools","IconUrl":"https://www.cpuid.com/medias/images/softwares/cpu-z.png"},
   {"Name":"OCCT","Id":"OCBase.OCCT.Personal","Source":"winget","Category":"Tools","IconUrl":"https://www.ocbase.com/favicon.ico"},
+  {"Name":"MSI Afterburner","Id":"Guru3D.Afterburner","Source":"winget","Category":"Tools","IconUrl":""},
   {"IconUrl":"https://github.com/ShareX.png","Source":"winget","Name":"ShareX","Id":"ShareX.ShareX","Category":"Tools"},
   {"IconUrl":"https://github.com/malwarebytes.png","Source":"winget","Name":"Malwarebytes","Id":"Malwarebytes.Malwarebytes","Category":"Tools"},
   {"IconUrl":"https://github.com/pbatard/rufus/raw/master/res/icons/rufus.ico","Source":"winget","Name":"Rufus","Id":"Rufus.Rufus","Category":"Tools"}
