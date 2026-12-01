@@ -1,7 +1,8 @@
-<#
-  Draws the Baze logo (a "Q" whose tail turns into a base line) and writes
-  ..\assets\logo.png (512 px), ..\assets\logo-mark.png (white mark only, transparent)
-  and ..\assets\Baze.ico (16-256 px).
+﻿<#
+  Draws the BΛZE logo (the "B" mark: an open, slanted B with a blue base block) and writes
+  ..\assets\logo.png       (512 px app icon: mark on a dark navy tile)
+  ..\assets\logo-mark.png  (512 px mark only, transparent - used in the title bar)
+  ..\assets\Baze.ico       (16-256 px, from the app icon)
 
   Usage:  powershell -STA -ExecutionPolicy Bypass -File .\tools\Build-Logo.ps1
 #>
@@ -10,21 +11,55 @@ $root   = Split-Path $PSScriptRoot -Parent
 $assets = Join-Path $root 'assets'
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 
-function New-Mark([Windows.Media.DrawingContext]$dc, [double]$s, [Windows.Media.Brush]$ink) {
-  # all coordinates on a 512 grid, scaled by $s
-  function P([double]$x, [double]$y) { [Windows.Point]::new($x * $s, $y * $s) }
-  $pen = [Windows.Media.Pen]::new($ink, (44 * $s))
-  $pen.StartLineCap = 'Round'; $pen.EndLineCap = 'Round'; $pen.LineJoin = 'Round'
-  # the ring of the Q
-  $dc.DrawEllipse($null, $pen, (P 250 218), (112 * $s), (112 * $s))
-  # tail: starts on the ring at 45 degrees, runs down and turns into the base line
-  $tail = [Windows.Media.StreamGeometry]::new()
-  $ctx = $tail.Open()
-  $ctx.BeginFigure((P 329 297), $false, $false)
-  $ctx.LineTo((P 384 394), $true, $true)
-  $ctx.LineTo((P 136 394), $true, $true)   # the base
-  $ctx.Close()
-  $dc.DrawGeometry($null, $pen, $tail)
+function C([string]$hex) { [Windows.Media.ColorConverter]::ConvertFromString($hex) }
+
+# The mark is drawn in its design grid (x 422..798, y 411..752) and then fitted into the target square.
+function Get-MarkGeometry {
+  function P([double]$x, [double]$y) { [Windows.Point]::new($x, $y) }
+  # white "B": top bar, both bowls and the bottom bar; both counters stay open to the left
+  $b = [Windows.Media.StreamGeometry]::new(); $c = $b.Open()
+  $c.BeginFigure((P 470 411), $true, $true)
+  $c.LineTo((P 690 411), $true, $true)
+  $c.BezierTo((P 740 411), (P 778 450), (P 778 500), $true, $true)       # upper bowl
+  $c.BezierTo((P 778 535), (P 765 560), (P 748 572), $true, $true)       # waist
+  $c.BezierTo((P 780 590), (P 798 625), (P 798 665), $true, $true)       # lower bowl
+  $c.BezierTo((P 798 715), (P 760 752), (P 705 752), $true, $true)
+  $c.LineTo((P 570 752), $true, $true)                                   # bottom edge
+  $c.LineTo((P 606 682), $true, $true)                                   # slanted foot, parallel to the blue block
+  $c.LineTo((P 680 682), $true, $true)                                   # lower counter
+  $c.BezierTo((P 700 682), (P 712 665), (P 712 646), $true, $true)
+  $c.BezierTo((P 712 627), (P 700 611), (P 680 611), $true, $true)
+  $c.LineTo((P 500 611), $true, $true)                                   # middle bar
+  $c.LineTo((P 541 552), $true, $true)
+  $c.BezierTo((P 545 546), (P 550 543), (P 557 543), $true, $true)
+  $c.LineTo((P 675 542), $true, $true)                                   # upper counter
+  $c.BezierTo((P 692 542), (P 705 528), (P 705 511), $true, $true)
+  $c.BezierTo((P 705 494), (P 692 481), (P 675 481), $true, $true)
+  $c.LineTo((P 521 481), $true, $true)
+  $c.BezierTo((P 511 481), (P 504 477), (P 499 469), $true, $true)       # top bar, slanted start
+  $c.Close(); $b.Freeze()
+  # blue base block (parallelogram)
+  $k = [Windows.Media.StreamGeometry]::new(); $c = $k.Open()
+  $c.BeginFigure((P 500 650), $true, $true)
+  $c.LineTo((P 607 650), $true, $true); $c.LineTo((P 560 752), $true, $true); $c.LineTo((P 422 752), $true, $true)
+  $c.LineTo((P 482 659), $true, $true); $c.BezierTo((P 486 653), (P 492 650), (P 500 650), $true, $true)
+  $c.Close(); $k.Freeze()
+  @{ B = $b; Block = $k }
+}
+$Mark = Get-MarkGeometry
+$White = [Windows.Media.LinearGradientBrush]::new((C '#FFFFFF'), (C '#DCE3F7'), 90)
+$Blue  = [Windows.Media.LinearGradientBrush]::new((C '#3A97FF'), (C '#1652F0'), 35)
+
+function Draw-Mark([Windows.Media.DrawingContext]$dc, [double]$px, [double]$fill) {
+  # fit the 376 x 341 design box into $fill of the square, centred
+  $s = ($px * $fill) / 376.0
+  $ox = ($px - 376 * $s) / 2 - 422 * $s; $oy = ($px - 341 * $s) / 2 - 411 * $s
+  $tg = New-Object Windows.Media.TransformGroup
+  $tg.Children.Add([Windows.Media.ScaleTransform]::new($s, $s)); $tg.Children.Add([Windows.Media.TranslateTransform]::new($ox, $oy))
+  $dc.PushTransform($tg)
+  $dc.DrawGeometry($Blue, $null, $Mark.Block)
+  $dc.DrawGeometry($White, $null, $Mark.B)
+  $dc.Pop()
 }
 
 function Save-Png([Windows.Media.Imaging.BitmapSource]$bmp, [string]$path) {
@@ -34,15 +69,20 @@ function Save-Png([Windows.Media.Imaging.BitmapSource]$bmp, [string]$path) {
 }
 
 function Render-Icon([int]$px, [bool]$withTile) {
-  $s = $px / 512.0
   $dv = New-Object Windows.Media.DrawingVisual
   $dc = $dv.RenderOpen()
   if ($withTile) {
-    $bg = New-Object Windows.Media.LinearGradientBrush(
-      [Windows.Media.Color]::FromRgb(0x86, 0x68, 0xFF), [Windows.Media.Color]::FromRgb(0x4E, 0x33, 0xC8), 50)
-    $dc.DrawRoundedRectangle($bg, $null, (New-Object Windows.Rect(0, 0, $px, $px)), 112 * $s, 112 * $s)
+    $r = 112 * $px / 512.0
+    $rect = [Windows.Rect]::new(0, 0, $px, $px)
+    $dc.DrawRoundedRectangle([Windows.Media.LinearGradientBrush]::new((C '#0B1230'), (C '#03050F'), 60), $null, $rect, $r, $r)
+    # soft blue glow from the corners, like the original artwork
+    $glow = [Windows.Media.RadialGradientBrush]::new((C '#5A2E6BFF'), (C '#002E6BFF'))
+    $glow.Center = [Windows.Point]::new(1.0, 1.0); $glow.GradientOrigin = $glow.Center; $glow.RadiusX = 0.9; $glow.RadiusY = 0.9
+    $dc.DrawRoundedRectangle($glow, $null, $rect, $r, $r)
+    Draw-Mark $dc $px $(if ($px -le 24) { 0.74 } else { 0.62 })   # a bit larger at tiny sizes
+  } else {
+    Draw-Mark $dc $px 0.96
   }
-  New-Mark $dc $s ([Windows.Media.Brushes]::White)
   $dc.Close()
   $rtb = New-Object Windows.Media.Imaging.RenderTargetBitmap($px, $px, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
   $rtb.Render($dv)

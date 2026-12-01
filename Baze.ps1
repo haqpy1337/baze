@@ -557,7 +557,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $Xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Baze" Width="1180" Height="800" MinWidth="980" MinHeight="640"
+        Title="B&#x039B;ZE" Width="1180" Height="800" MinWidth="980" MinHeight="640"
         WindowStartupLocation="CenterScreen" WindowStyle="None" ResizeMode="CanResize"
         Background="Transparent" FontFamily="Segoe UI Variable Text, Segoe UI" Foreground="#F7F5FF"
         UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
@@ -834,7 +834,7 @@ $Xaml = @'
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
           <Image x:Name="LogoImg" Width="24" Height="24" Margin="0,0,10,0" VerticalAlignment="Center"/>
-          <TextBlock Text="Baze" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" FontFamily="Segoe UI Variable Display, Segoe UI"/>
+          <TextBlock Text="B&#x2009;&#x039B;&#x2009;Z&#x2009;E" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" FontFamily="Segoe UI Variable Display, Segoe UI"/>
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
           <RadioButton x:Name="NavOverview" GroupName="nav" Style="{StaticResource Step}" Tag="1" IsChecked="True" Content="Overview"/>
@@ -1659,7 +1659,7 @@ function Export-FsReport {
   $i = $script:SysInfo
   $sb = New-Object System.Text.StringBuilder
   [void]$sb.Append(@'
-<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Baze report</title>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>B&#923;ZE report</title>
 <style>
 body{margin:0;font-family:"Segoe UI",system-ui,sans-serif;background:#f6f5fa;color:#1d1830;padding:40px}
 .wrap{max-width:920px;margin:0 auto}
@@ -1672,7 +1672,7 @@ th{color:#6b6482;font-weight:600;width:28%}
 pre{white-space:pre-wrap;font-family:"Cascadia Mono",Consolas,monospace;font-size:12px;color:#3d3654;margin:0}
 </style></head><body><div class="wrap">
 '@)
-  [void]$sb.Append("<h1>Baze report</h1><div class='sub'>Created $(Get-Date -Format 'yyyy-MM-dd HH:mm') with Baze $Version</div>")
+  [void]$sb.Append("<h1>B&#923;ZE report</h1><div class='sub'>Created $(Get-Date -Format 'yyyy-MM-dd HH:mm') with Baze $Version</div>")
   if ($i) {
     [void]$sb.Append("<div class='card'><h2>System</h2><table>")
     foreach ($row in @(@('Motherboard', $i.Board), @('BIOS', $i.Bios), @('Processor', $i.Cpu), @('Graphics', ($i.Gpu -replace "`n", ', ')), @('Memory', $i.Ram), @('Windows', $i.Os))) {
@@ -2058,7 +2058,7 @@ foreach ($nav in 'NavOverview', 'NavDrivers', 'NavApps', 'NavSettings', 'NavFini
   $rb.Tag = $g
 }
 # logo in the title bar and as taskbar icon
-foreach ($pair in @(@('logo.png', 'img'), @('Baze.ico', 'icon'))) {
+foreach ($pair in @(@('logo-mark.png', 'img'), @('Baze.ico', 'icon'))) {
   $lf = Join-Path $AppRoot "assets\$($pair[0])"
   if (Test-Path $lf) {
     try {

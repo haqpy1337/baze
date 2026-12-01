@@ -1,4 +1,10 @@
-# Baze 0.5
+<p align="center"><img src="assets/logo.png" width="128" alt="BΛZE logo"></p>
+
+<h1 align="center">BΛZE</h1>
+
+<p align="center">Base setup for a fresh Windows PC &middot; version 0.5</p>
+
+*Written BΛZE, said and typed "Baze": file names, folders and the repository use the plain spelling.*
 
 Sets up a freshly installed Windows PC: reads the hardware, walks you through the drivers,
 installs apps with one click, applies a few sensible Windows settings and removes itself when
