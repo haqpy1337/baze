@@ -23,7 +23,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build Baze.exe and package
         shell: pwsh
@@ -43,7 +43,7 @@ jobs:
 
       - name: Upload unsigned build
         id: upload-unsigned
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Baze-unsigned
           path: dist/Baze/
@@ -75,7 +75,7 @@ jobs:
           Write-Host "SHA-256: $h"
 
       - name: Upload release files
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Baze-release
           path: out/
