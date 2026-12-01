@@ -46,7 +46,7 @@ if ($LASTEXITCODE -ne 0) { throw "csc failed ($LASTEXITCODE)" }
 Remove-Item $verCs
 
 # 2. files for the user (the tools folder is only needed for development)
-foreach ($f in 'Baze.ps1', 'apps.json', 'Start.cmd', 'autounattend.xml', 'README.md', 'LICENSE') {
+foreach ($f in 'Baze.ps1', 'apps.json', 'Start.cmd', 'autounattend.xml', 'README.md', 'LICENSE', 'CODE_SIGNING_POLICY.md') {
   Copy-Item (Join-Path $root $f) $out
 }
 foreach ($d in 'assets', 'icons') { Copy-Item (Join-Path $root $d) $out -Recurse }

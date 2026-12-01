@@ -1,0 +1,95 @@
+# Builds Baze on GitHub-hosted Windows runners, so every release binary comes straight from this
+# repository's source. Signing through SignPath runs as soon as the SignPath settings below exist;
+# until then the release is built and published unsigned.
+#
+# Repository settings used (Settings > Secrets and variables > Actions):
+#   secret   SIGNPATH_API_TOKEN       API token of the SignPath submitter user
+#   variable SIGNPATH_ORGANIZATION_ID
+#   variable SIGNPATH_PROJECT_SLUG    (e.g. baze)
+#   variable SIGNPATH_POLICY_SLUG     (e.g. release-signing)
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']          # pushing a tag such as v1.1 builds and publishes that release
+  workflow_dispatch:      # manual test build, nothing is published
+
+permissions:
+  contents: write         # create the GitHub release
+  actions: read           # SignPath reads the uploaded build artifact
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Baze.exe and package
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/Build-Release.ps1
+          $v = (Select-String -Path Baze.ps1 -Pattern "^\`$Version = '([\d\.]+)'").Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+        id: build
+
+      - name: Check tag matches version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          if ('${{ github.ref_name }}' -ne 'v${{ steps.build.outputs.version }}') {
+            throw "Tag ${{ github.ref_name }} does not match `$Version ${{ steps.build.outputs.version }} in Baze.ps1"
+          }
+
+      - name: Upload unsigned build
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: Baze-unsigned
+          path: dist/Baze/
+
+      - name: Sign with SignPath
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
+          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG }}'
+          signing-policy-slug: '${{ vars.SIGNPATH_POLICY_SLUG }}'
+          github-artifact-id: '${{ steps.upload-unsigned.outputs.artifact-id }}'
+          parameters: |
+            version: "${{ steps.build.outputs.version }}"
+          wait-for-completion: true
+          output-artifact-directory: 'signed/Baze'
+
+      - name: Package release
+        shell: pwsh
+        run: |
+          $v = '${{ steps.build.outputs.version }}'
+          $src = if (Test-Path signed/Baze/Baze.exe) { 'signed/Baze' } else { 'dist/Baze' }
+          Write-Host "Packaging from $src"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path $src -DestinationPath "out/Baze-$v.zip"
+          $h = (Get-FileHash "out/Baze-$v.zip" -Algorithm SHA256).Hash
+          "$h  Baze-$v.zip" | Set-Content "out/Baze-$v.zip.sha256" -NoNewline
+          Write-Host "SHA-256: $h"
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: Baze-release
+          path: out/
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ steps.build.outputs.version }}'
+          $exists = gh release view '${{ github.ref_name }}' 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload '${{ github.ref_name }}' "out/Baze-$v.zip" "out/Baze-$v.zip.sha256" --clobber
+          } else {
+            gh release create '${{ github.ref_name }}' "out/Baze-$v.zip" "out/Baze-$v.zip.sha256" --title "BΛZE $v" --generate-notes
+          }

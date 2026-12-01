@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for Baze (kept here for reference; the active copy lives in the
+  SignPath project). The input is the "Baze-unsigned" GitHub artifact, i.e. the contents of dist\Baze.
+  Signed: Baze.exe (launcher) and Baze.ps1 (the app). Everything else is data (JSON, PNG, ICO, text).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="Baze.exe" product-name="Baze" product-version="${version}">
+      <authenticode-sign/>
+    </pe-file>
+    <powershell-file path="Baze.ps1">
+      <authenticode-sign/>
+    </powershell-file>
+  </zip-file>
+</artifact-configuration>

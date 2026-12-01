@@ -76,6 +76,18 @@ Logs are kept in `%TEMP%\Baze` while Baze is in use.
   there is no warning. Code signing through the SignPath Foundation is planned.
 - The Riot Client is installed through the official VALORANT package (there is no standalone one in winget).
 
+## Code signing policy
+
+Releases are built by GitHub Actions from this repository. Signing through the SignPath Foundation
+has been applied for; details, team roles and the privacy policy are in
+[CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+
+## Privacy
+
+Baze has no telemetry and uploads nothing. It only contacts ASUS (driver and BIOS lookup on ASUS
+boards), winget / the Microsoft Store and Windows Update. See the
+[privacy policy](CODE_SIGNING_POLICY.md#privacy-policy) for exactly what is sent.
+
 ## Trademarks
 
 App names and logos are trademarks of their respective owners. Baze shows them only so you can
