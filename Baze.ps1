@@ -1,0 +1,2114 @@
+﻿<#
+  Baze - set up a freshly installed Windows PC
+
+  Run:        double-click Start.cmd (asks for administrator rights)
+  Test mode:  powershell -STA -ExecutionPolicy Bypass -File Baze.ps1 -NoElevate
+  Self test:  powershell -STA -ExecutionPolicy Bypass -File Baze.ps1 -SelfTest
+#>
+param(
+  [switch]$NoElevate,   # run without admin rights (installing is disabled)
+  [switch]$SelfTest,    # check detection without showing a window
+  [string]$Snapshot     # development: render every page off-screen as PNG into this folder
+)
+if ($Snapshot) { $NoElevate = $true }
+
+$ErrorActionPreference = 'Stop'
+$Version = '0.5'
+$AppRoot = $PSScriptRoot
+
+# ---------------------------------------------------------------- admin rights
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+  [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $IsAdmin -and -not $NoElevate -and -not $SelfTest) {
+  try {
+    Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', "`"$PSCommandPath`"")
+    exit
+  } catch { $NoElevate = $true }
+}
+
+# ---------------------------------------------------------------- paths & mode
+$InstalledDir    = Join-Path $env:ProgramData 'Baze'
+$IsInstalledCopy = $AppRoot.TrimEnd('\') -ieq $InstalledDir
+$IsRemovable     = $false
+try {
+  $drive = Split-Path -Qualifier $AppRoot
+  $IsRemovable = ((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$drive'").DriveType -eq 2)
+} catch { }
+$WorkDir = Join-Path $env:TEMP 'Baze'
+$IconDir = Join-Path $AppRoot 'icons'
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+$LogFile = Join-Path $WorkDir 'freshstart.log'
+[Environment]::CurrentDirectory = $env:TEMP
+
+$script:LogBox = $null
+$script:ActNow = $null
+function Write-FsLog([string]$Text, [switch]$FileOnly) {
+  try { Add-Content -Path $LogFile -Value ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Text) -Encoding UTF8 } catch { }
+  if (-not $FileOnly -and $script:LogBox) {
+    $script:LogBox.AppendText(('{0:HH:mm:ss}   {1}' -f (Get-Date), $Text) + "`r`n")
+    $script:LogBox.ScrollToEnd()
+    $script:ActNow.Text = $Text.Trim()
+  }
+}
+
+# ================================================================= shared library
+# Loaded by the main window AND by every background runspace.
+$FsLib = {
+  $ProgressPreference = 'SilentlyContinue'
+  $VendorPci = @{ '1022'='AMD'; '1002'='AMD (Radeon)'; '10DE'='NVIDIA'; '8086'='Intel'; '10EC'='Realtek';
+    '14C3'='MediaTek'; '17CB'='Qualcomm'; '168C'='Qualcomm Atheros'; '14E4'='Broadcom'; '1B21'='ASMedia';
+    '1D6A'='Marvell (Aquantia)'; '144D'='Samsung'; '15B7'='Western Digital'; '1987'='Phison' }
+  $VendorUsb = @{ '0E8D'='MediaTek'; '13D3'='AzureWave module'; '0BDA'='Realtek'; '8087'='Intel';
+    '0CF3'='Qualcomm Atheros'; '0489'='Foxconn module'; '04CA'='Lite-On module'; '0B05'='ASUS';
+    '046D'='Logitech'; '1532'='Razer'; '1B1C'='Corsair'; '1038'='SteelSeries'; '0951'='HyperX' }
+  $VendorAcpi = @{ 'AMDIF'='AMD'; 'AMDI'='AMD'; 'ITE'='ITE Tech'; 'RTK'='Realtek'; 'INTC'='Intel'; 'INT'='Intel';
+    'NVDA'='NVIDIA'; 'MSFT'='Microsoft' }
+  $ProblemText = @{ 1='Not configured correctly'; 3='Driver is corrupted'; 10='Device cannot start';
+    12='Resource conflict'; 14='Restart required'; 18='Reinstall the driver'; 19='Registry entry is corrupted';
+    24='Device not ready'; 28='No driver installed'; 31='Driver could not be loaded';
+    32='Driver service is disabled'; 37='Driver reported an error'; 39='Driver missing or corrupted';
+    43='Device reported a problem (code 43), usually a wrong or missing driver'; 48='Driver is blocked';
+    52='Driver signature is invalid' }
+  $AsusApi = 'https://rog.asus.com/support/webapi/ProductV2'
+
+  function Send-Log([string]$Text) { $Q.Enqueue(@{ T = 'log'; Text = $Text }) }
+
+  function Get-FsVendor([string]$InstanceId) {
+    if ($InstanceId -match 'VEN_([0-9A-F]{4})') {
+      if ($VendorPci.ContainsKey($Matches[1])) { return $VendorPci[$Matches[1]] } ; return "PCI vendor $($Matches[1])" }
+    if ($InstanceId -match 'VID_([0-9A-F]{4})') {
+      if ($VendorUsb.ContainsKey($Matches[1])) { return $VendorUsb[$Matches[1]] } ; return "USB vendor $($Matches[1])" }
+    if ($InstanceId -match '^ACPI\\([A-Z]+)') {
+      $p = $Matches[1]
+      foreach ($k in ($VendorAcpi.Keys | Sort-Object Length -Descending)) { if ($p.StartsWith($k)) { return $VendorAcpi[$k] } }
+      return "ACPI ($p)" }
+    return 'Unknown'
+  }
+
+  function Get-FsSystemInfo {
+    $bb   = Get-CimInstance Win32_BaseBoard
+    $bios = Get-CimInstance Win32_BIOS
+    $cpu  = @(Get-CimInstance Win32_Processor)[0]
+    $mem  = @(Get-CimInstance Win32_PhysicalMemory)
+    $os   = Get-CimInstance Win32_OperatingSystem
+    $disp = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue)
+
+    $vendor = "$($bb.Manufacturer)".Trim()
+    $short = switch -Regex ($vendor) { 'ASUS' { 'ASUS' } 'Micro-Star|MSI' { 'MSI' } 'Gigabyte' { 'Gigabyte' } 'ASRock' { 'ASRock' } default { $vendor } }
+    $model = "$($bb.Product)".Trim()
+    $q = [uri]::EscapeDataString($model)
+    $boardUrl = switch ($short) {
+      'ASUS'     { "https://www.asus.com/support/search-results/?keyword=$q" }
+      'MSI'      { "https://www.msi.com/search/$q" }
+      'Gigabyte' { "https://www.gigabyte.com/Search?kw=$q" }
+      'ASRock'   { "https://www.asrock.com/search/index.asp?Keyword=$q" }
+      default    { 'https://www.bing.com/search?q=' + [uri]::EscapeDataString("$vendor $model drivers") }
+    }
+    $slug = ($model.ToLower() -replace '[^a-z0-9]+', '-').Trim('-')
+
+    $gpuNames = @($disp | ForEach-Object { $_.FriendlyName })
+    $ven = @($disp | ForEach-Object { if ($_.InstanceId -match 'VEN_([0-9A-F]{4})') { $Matches[1] } })
+    $gpuVendor = $null; $gpuUrl = $null
+    if     ($ven -contains '10DE') { $gpuVendor = 'NVIDIA'; $gpuUrl = 'https://www.nvidia.com/en-us/drivers/' }
+    elseif ($ven -contains '1002') { $gpuVendor = 'AMD';    $gpuUrl = 'https://www.amd.com/en/support/download/drivers.html' }
+    elseif ($ven -contains '8086') { $gpuVendor = 'Intel';  $gpuUrl = 'https://www.intel.com/content/www/us/en/support/detect.html' }
+    $gpuNote = $null
+    if (@($gpuNames | Where-Object { $_ -match 'Basic Display|Standardanzeige|Standard-VGA' }).Count) { $gpuNote = 'No proper graphics driver installed yet.' }
+    $mainGpu = @($gpuNames | Where-Object { $_ -match 'NVIDIA|Radeon RX|Arc' }) | Select-Object -First 1
+    if (-not $mainGpu) { $mainGpu = $gpuNames | Select-Object -First 1 }
+
+    $first = $mem | Select-Object -First 1
+    $speed = $first.ConfiguredClockSpeed
+    $type  = $first.SMBIOSMemoryType
+    $ddr   = switch ($type) { 34 { 'DDR5' } 26 { 'DDR4' } default { '' } }
+    $gb    = [math]::Round((($mem | Measure-Object Capacity -Sum).Sum) / 1GB)
+    $ramNote = $null
+    if (($type -eq 34 -and $speed -le 4800) -or ($type -eq 26 -and $speed -le 2133)) {
+      $ramNote = 'Running at stock speed. Enable EXPO/XMP in the BIOS (called DOCP on some ASUS boards).' }
+
+    [pscustomobject]@{
+      Board       = "$short $model"
+      BoardVendor = $short
+      BoardModel  = $model
+      AsusSlug    = $slug
+      BoardUrl    = $boardUrl
+      BiosVersion = "$($bios.SMBIOSBIOSVersion)".Trim()
+      Bios        = "$($bios.SMBIOSBIOSVersion), $($bios.ReleaseDate.ToString('yyyy-MM-dd'))"
+      Cpu         = ("$($cpu.Name)".Trim() -replace '\s+\d+-Core Processor$', '')
+      CpuVendor   = $(if ("$($cpu.Manufacturer)" -match 'AMD') { 'AMD' } elseif ("$($cpu.Manufacturer)" -match 'Intel') { 'Intel' } else { 'Other' })
+      Gpu         = ($gpuNames -join "`n")
+      MainGpu     = "$mainGpu"
+      GpuVendor   = $gpuVendor
+      GpuUrl      = $gpuUrl
+      GpuNote     = $gpuNote
+      RamShort    = "$gb GB $ddr"
+      Ram         = "$gb GB $ddr, $speed MT/s, $($mem.Count) modules"
+      RamNote     = $ramNote
+      Os          = "$($os.Caption -replace '^Microsoft ', '') (build $($os.BuildNumber))"
+    }
+  }
+
+  # ---------- ASUS support data (public API behind the ASUS support pages)
+  function Convert-FsAsusFile($f) {
+    if (-not $f) { return $null }
+    $path = "$($f.DownloadUrl.Global)"
+    [pscustomobject]@{
+      Title    = "$($f.Title)".Trim()
+      Version  = "$($f.Version)"
+      Size     = "$($f.FileSize)"
+      Date     = ("$($f.ReleaseDate)" -replace '/', '-')
+      Url      = $(if ($path -match '^https?:') { $path } else { 'https://dlcdnets.asus.com' + $path })
+      Sha256   = "$($f.sha256)".Trim().ToUpper()
+      FileName = [IO.Path]::GetFileName($path)
+    }
+  }
+  function Get-FsAsusDrivers([string]$Slug) {
+    $r = Invoke-RestMethod "$AsusApi/GetPDDrivers?website=global&model=$Slug&osid=52" -TimeoutSec 30
+    if ($r.Status -ne 'SUCCESS') { throw "ASUS doesn't know the model '$Slug'." }
+    $map = @{}
+    foreach ($o in @($r.Result.Obj)) { $map["$($o.Name)"] = @($o.Files) }
+    $map
+  }
+  function Get-FsAsusBios([string]$Slug) {
+    $r = Invoke-RestMethod "$AsusApi/GetPDBIOS?website=global&model=$Slug&pdid=0&m1id=&cpu=&LevelTagId=" -TimeoutSec 30
+    if ($r.Status -ne 'SUCCESS') { throw "No BIOS data for '$Slug'." }
+    foreach ($o in @($r.Result.Obj)) { foreach ($f in @($o.Files)) { return (Convert-FsAsusFile $f) } }
+    $null
+  }
+
+  # ---------- driver plan: which steps, which state, which package
+  function Get-FsDriverPlan($Sys) {
+    $all = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)
+    $drv = @{}
+    foreach ($d in @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue)) { if ($d.DeviceID) { $drv[$d.DeviceID.ToUpper()] = $d } }
+    $uninst = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                                 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName })
+    $asus = $null; $asusErr = $null
+    if ($Sys.BoardVendor -eq 'ASUS') {
+      try { Send-Log "Getting the driver list for $($Sys.BoardModel) from ASUS (rog.asus.com)..."; $asus = Get-FsAsusDrivers $Sys.AsusSlug }
+      catch { $asusErr = $_.Exception.Message; Send-Log "ASUS lookup failed: $asusErr" }
+    }
+
+    function Pick([string]$Cat, [string]$Rx, [string]$NotRx) {
+      if (-not $asus -or -not $asus.ContainsKey($Cat)) { return $null }
+      foreach ($f in $asus[$Cat]) {   # ASUS lists the newest version first
+        if ("$($f.Title)" -match $Rx -and (-not $NotRx -or "$($f.Title)" -notmatch $NotRx)) { return (Convert-FsAsusFile $f) } }
+      $null
+    }
+    function DevInfo($d) {
+      $sd = $drv[$d.InstanceId.ToUpper()]
+      $code = $null
+      if ($d.Status -ne 'OK') { try { $code = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_ProblemCode -ErrorAction Stop).Data } catch { } }
+      [pscustomobject]@{
+        Name = $(if ($d.FriendlyName) { $d.FriendlyName } else { 'Unknown device' })
+        InstanceId = $d.InstanceId; Code = $code
+        Provider = "$($sd.DriverProviderName)"; Version = "$($sd.DriverVersion)"
+        Problem = [bool]($code -and $code -ne 22)
+      }
+    }
+    function StepState($devs) {
+      $devs = @($devs)
+      if (@($devs | Where-Object { $_.Problem }).Count) { return 'missing' }
+      if (@($devs | Where-Object { $_.Provider -match '^Microsoft' -or -not $_.Provider }).Count) { return 'generic' }
+      'ok'
+    }
+    function InstalledText($devs) {
+      $d = @($devs | Where-Object { -not $_.Problem -and $_.Version }) | Select-Object -First 1
+      if ($d) { "Installed: version $($d.Version) ($($d.Provider))" } else { '' }
+    }
+    $fallbackUrl = $Sys.BoardUrl
+    $steps = New-Object System.Collections.ArrayList
+    $covered = New-Object System.Collections.ArrayList
+    function Add-Step([string]$Key, [string]$Title, [string]$Glyph, [string]$Why, $Devs, [string]$State, [string]$Installed, $Pkgs, [string]$LinkText, [string]$LinkUrl) {
+      foreach ($d in @($Devs)) { [void]$covered.Add($d.InstanceId) }
+      $p = @($Pkgs | Where-Object { $_ })
+      if (-not $LinkUrl -and $p.Count -eq 0 -and $State -ne 'ok') { $LinkText = 'Open driver page'; $LinkUrl = $fallbackUrl }
+      [void]$steps.Add([pscustomobject]@{ Key = $Key; Title = $Title; Glyph = $Glyph; Why = $Why
+        Devices = @($Devs | ForEach-Object { $_.Name } | Select-Object -Unique); State = $State; Installed = $Installed
+        Packages = $p; LinkText = $LinkText; LinkUrl = $LinkUrl })
+    }
+    $vendorRx = @{ 'MediaTek' = 'MediaTek|MTK'; 'Qualcomm' = 'QCA|Qualcomm'; 'Intel' = 'Intel'; 'Realtek' = 'Realtek'; 'Marvell' = 'Marvell|Aquantia' }
+
+    # 1) chipset
+    $chipDevs = @($all | Where-Object { $_.Status -eq 'Error' -and $_.Class -notin 'Display','Net','Bluetooth','MEDIA','UCM' -and
+      ($_.InstanceId -match '^ACPI\\(AMDI|INT)' -or $_.InstanceId -match 'VEN_(1022|8086)') } | ForEach-Object { DevInfo $_ } | Where-Object { $_.Problem })
+    if ($Sys.CpuVendor -eq 'AMD') {
+      $sw = $uninst | Where-Object { $_.DisplayName -match 'AMD Chipset Software' } | Select-Object -First 1
+      $pk = Pick 'Chipset' 'AMD.*Chipset|Chipset.*AMD' 'NPU|RAID'; $brand = 'AMD'
+    } else {
+      $sw = $uninst | Where-Object { $_.DisplayName -match 'Intel.*Chipset' } | Select-Object -First 1
+      $pk = Pick 'Chipset' 'Intel.*(Chipset|INF)' 'RAID|RST'; $brand = 'Intel'
+    }
+    $st = if ($chipDevs.Count) { 'missing' } elseif ($sw) { 'ok' } else { 'generic' }
+    $inst = if ($sw) { "Installed: $($sw.DisplayName) $($sw.DisplayVersion)" } elseif ($chipDevs.Count) { "$($chipDevs.Count) system device(s) without a driver" } else { 'Chipset software not installed' }
+    Add-Step 'chipset' "Chipset ($brand)" ([string][char]0xE950) 'The base for everything else: USB, power management and system devices. Install this first.' $chipDevs $st $inst @($pk) '' ''
+
+    # 2) Wi-Fi
+    $wl = @($all | Where-Object { $_.InstanceId -match '^PCI\\VEN_(14C3|17CB|168C|8086|10EC)' -and
+      "$($_.FriendlyName)" -match 'Wi-?Fi|Wireless|WLAN|802\.11|Netzwerkcontroller|Network Controller' } | ForEach-Object { DevInfo $_ })
+    $wlVendor = $null
+    if ($wl.Count) {
+      $wlVendor = switch -Regex ($wl[0].InstanceId) { 'VEN_14C3' { 'MediaTek' } 'VEN_(17CB|168C)' { 'Qualcomm' } 'VEN_8086' { 'Intel' } 'VEN_10EC' { 'Realtek' } }
+      $pk = Pick 'Wireless' $vendorRx[$wlVendor] ''
+      Add-Step 'wlan' "Wi-Fi ($wlVendor)" ([string][char]0xE701) "Your board has a $wlVendor chip, so it needs the $wlVendor driver. Many boards ship with chips from different vendors, so the wrong one is easy to pick." $wl (StepState $wl) (InstalledText $wl) @($pk) '' ''
+    }
+
+    # 3) Bluetooth
+    $bt = @($all | Where-Object { $_.Class -eq 'Bluetooth' -and $_.InstanceId -match '^USB\\VID_' } | ForEach-Object { DevInfo $_ })
+    if ($bt.Count) {
+      $btVendor = $wlVendor
+      if (-not $btVendor) { $btVendor = switch -Regex ($bt[0].InstanceId) { 'VID_0E8D' { 'MediaTek' } 'VID_(0CF3)' { 'Qualcomm' } 'VID_8087' { 'Intel' } 'VID_0BDA' { 'Realtek' } default { $null } } }
+      $pk = if ($btVendor) { Pick 'Bluetooth' $vendorRx[$btVendor] '' } else { $null }
+      $label = if ($btVendor) { "Bluetooth ($btVendor)" } else { 'Bluetooth' }
+      Add-Step 'bluetooth' $label ([string][char]0xE702) 'Usually sits on the same module as Wi-Fi and needs the driver from the same vendor.' $bt (StepState $bt) (InstalledText $bt) @($pk) '' ''
+    }
+
+    # 4) Ethernet
+    $lan = @($all | Where-Object { $_.Class -eq 'Net' -and $_.InstanceId -match '^PCI\\VEN_(10EC|8086|1D6A)' -and
+      "$($_.FriendlyName)" -notmatch 'Wi-?Fi|Wireless|WLAN|802\.11' } | ForEach-Object { DevInfo $_ })
+    if ($lan.Count) {
+      $lanVendor = switch -Regex ($lan[0].InstanceId) { 'VEN_10EC' { 'Realtek' } 'VEN_8086' { 'Intel' } 'VEN_1D6A' { 'Marvell' } }
+      $pk = Pick 'LAN' $vendorRx[$lanVendor] ''
+      Add-Step 'lan' "Ethernet ($lanVendor)" ([string][char]0xE839) 'Windows usually brings a working generic driver. The vendor driver tends to be faster and more stable.' $lan (StepState $lan) (InstalledText $lan) @($pk) '' ''
+    }
+
+    # 5) audio (Realtek codec on HD Audio, or attached over internal USB on newer boards)
+    $aud = @($all | Where-Object { $_.InstanceId -match '^HDAUDIO\\FUNC_01&VEN_10EC' -or
+      ($_.Class -eq 'MEDIA' -and $_.InstanceId -match '^USB\\' -and "$($_.FriendlyName)" -match 'Realtek') } | ForEach-Object { DevInfo $_ })
+    if ($aud.Count) {
+      $pk = Pick 'Audio' 'Realtek' ''
+      Add-Step 'audio' 'Audio (Realtek)' ([string][char]0xE767) 'Onboard audio: speakers, headphones and microphone.' $aud (StepState $aud) (InstalledText $aud) @($pk) '' ''
+    }
+
+    # 6) USB-C
+    $ucm = @($all | Where-Object { $_.InstanceId -match '^ACPI\\(ITE|RTK)' } | ForEach-Object { DevInfo $_ })
+    if ($ucm.Count) {
+      $pks = @()
+      if (@($ucm | Where-Object { $_.InstanceId -match '^ACPI\\ITE' }).Count) { $pks += Pick 'USB' 'ITE' '' }
+      if (@($ucm | Where-Object { $_.InstanceId -match '^ACPI\\RTK' }).Count) { $pks += Pick 'USB' 'Realtek.*(UCM|Ucm)' '' }
+      $st = if (@($ucm | Where-Object { $_.Problem }).Count) { 'missing' } else { 'ok' }
+      $inst = if ($st -eq 'ok') { 'All USB-C controllers are working.' } else { '' }
+      Add-Step 'usbc' 'USB-C ports' ([string][char]0xECF0) "Handles charging and display output over USB-C. USB-C usually works without it, but errors aren't reported properly." $ucm $st $inst $pks '' ''
+    }
+
+    # 7) graphics
+    $gpu = @($all | Where-Object { $_.Class -eq 'Display' } | ForEach-Object { DevInfo $_ })
+    if ($gpu.Count) {
+      $pks = @()
+      $amdIgpu = @($gpu | Where-Object { $_.InstanceId -match 'VEN_1002' -and $_.Name -match 'Radeon\(TM\) Graphics$' })
+      if ($amdIgpu.Count) { $pks += Pick 'VGA' 'AMD' '' }
+      $lt = ''; $lu = ''
+      if ($Sys.GpuVendor -eq 'NVIDIA') { $lt = 'NVIDIA drivers'; $lu = $Sys.GpuUrl }
+      elseif ($Sys.GpuUrl -and $pks.Count -eq 0) { $lt = "$($Sys.GpuVendor) drivers"; $lu = $Sys.GpuUrl }
+      $st = StepState $gpu
+      if (@($gpu | Where-Object { $_.Name -match 'Basic Display|Standardanzeige' }).Count) { $st = 'missing' }
+      $inst = (@($gpu | Where-Object { $_.Version } | ForEach-Object { "$($_.Name): $($_.Version)" }) -join ',  ')
+      Add-Step 'gpu' 'Graphics' ([string][char]0xE7F4) "Get graphics drivers straight from the GPU vendor; they're the most up to date." $gpu $st $inst $pks $lt $lu
+    }
+
+    # remaining problem devices
+    $other = @($all | Where-Object { $_.Status -eq 'Error' -and $covered -notcontains $_.InstanceId } | ForEach-Object { DevInfo $_ } | Where-Object { $_.Problem } |
+      ForEach-Object {
+        $code = [int]$_.Code
+        [pscustomobject]@{ Name = $_.Name; Vendor = (Get-FsVendor $_.InstanceId); InstanceId = $_.InstanceId
+          Problem = $(if ($ProblemText.ContainsKey($code)) { $ProblemText[$code] } else { "Error code $code" }) } })
+
+    [pscustomobject]@{ Steps = $steps.ToArray(); Other = $other; IsAsus = [bool]$asus; AsusError = $asusErr }
+  }
+
+
+  function Get-FsWingetPath {
+    $c = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $p = Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue |
+         Sort-Object FullName -Descending | Select-Object -First 1
+    if ($p) { return $p.FullName }
+    try { Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop; Start-Sleep -Seconds 3 } catch { }
+    $c = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return $null
+  }
+
+  function Get-FsInstalledIds([string]$Winget, [string]$Dir) {
+    $f = Join-Path $Dir 'installed.json'
+    Remove-Item $f -ErrorAction SilentlyContinue
+    & $Winget export -o $f --accept-source-agreements --disable-interactivity *> $null
+    if (-not (Test-Path $f)) { return , @() }
+    $j = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json
+    , @(foreach ($s in $j.Sources) { foreach ($p in $s.Packages) { $p.PackageIdentifier } })
+  }
+
+  function Save-FsVerified($Pkg, [string]$Dir) {
+    # Downloads a package, checks its SHA-256 hash and unpacks it. Returns the folder, or $null.
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $zip = Join-Path $Dir $Pkg.FileName
+    Send-Log "   Source: $($Pkg.Url)"
+    Invoke-WebRequest -Uri $Pkg.Url -OutFile $zip -UseBasicParsing
+    if ($Pkg.Sha256) {
+      $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToUpper()
+      Send-Log "   SHA-256 from ASUS: $($Pkg.Sha256)"
+      Send-Log "   SHA-256 of file:   $h"
+      if ($h -ne $Pkg.Sha256) { Remove-Item $zip -Force; Send-Log '   Hash does not match. File deleted, nothing was run.'; return $null }
+      Send-Log '   Hash matches, the file is unchanged.'
+    } else { Send-Log '   ASUS provides no hash for this file.' }
+    $out = Join-Path $Dir ([IO.Path]::GetFileNameWithoutExtension($Pkg.FileName))
+    if ($zip -match '\.zip$') { Expand-Archive -Path $zip -DestinationPath $out -Force; Send-Log "   Unpacked to $out" } else { $out = $Dir }
+    $out
+  }
+}
+
+# ================================================================= background jobs
+$JobScan = {
+  try {
+    Send-Log 'Reading hardware (motherboard, BIOS, CPU, graphics, memory)...'
+    $sys = Get-FsSystemInfo
+    $Q.Enqueue(@{ T = 'sysinfo'; Data = $sys })
+    if ($sys.BoardVendor -eq 'ASUS') {
+      Send-Log 'Checking ASUS for the latest BIOS...'
+      try { $Q.Enqueue(@{ T = 'bios'; Latest = (Get-FsAsusBios $sys.AsusSlug) }) }
+      catch { $Q.Enqueue(@{ T = 'bios'; Latest = $null; Error = $_.Exception.Message }) }
+    } else { $Q.Enqueue(@{ T = 'bios'; Latest = $null; Error = 'BIOS check is only available for ASUS boards so far.' }) }
+  } catch { $Q.Enqueue(@{ T = 'error'; Text = "Hardware detection: $($_.Exception.Message)" }) }
+}
+
+$JobDrivers = {
+  try {
+    Send-Log 'Checking every device and its driver...'
+    $plan = Get-FsDriverPlan $Arg
+    $Q.Enqueue(@{ T = 'drivers'; Plan = $plan })
+    $open = @($plan.Steps | Where-Object { $_.State -ne 'ok' }).Count
+    Send-Log "Driver check done: $(@($plan.Steps).Count) areas, $open still open."
+  } catch { $Q.Enqueue(@{ T = 'error'; Text = "Driver check: $($_.Exception.Message)" }) }
+}
+
+$JobDriverInstall = {
+  $pk = $Arg.Pkg; $key = $Arg.Key
+  function St([string]$t) { $Q.Enqueue(@{ T = 'drv-status'; Key = $key; File = $pk.FileName; Text = $t }) }
+  try {
+    Send-Log "Driver: $($pk.Title)"
+    St "Downloading ($($pk.Size))..."
+    $dir = Save-FsVerified $pk (Join-Path $WorkDir 'drivers')
+    if (-not $dir) { St 'Hash mismatch, cancelled'; $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $false }); return }
+    $setup = Get-ChildItem $dir -Recurse -Filter 'AsusSetup.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $setup) { $setup = Get-ChildItem $dir -Recurse -Include 'Setup.exe','Install.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if (-not $setup) {
+      St 'No installer found, opening the folder'
+      Send-Log "   No installer in the package. Opening $dir"
+      Start-Process explorer.exe $dir
+      $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $false }); return
+    }
+    St 'Installer is running, confirm the steps in its window...'
+    Send-Log "   Running: $($setup.FullName)"
+    $p = Start-Process -FilePath $setup.FullName -WorkingDirectory $setup.DirectoryName -Wait -PassThru
+    Send-Log "   Installer finished (exit code $($p.ExitCode))."
+    St "Installer finished (exit code $($p.ExitCode))"
+    $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $true; Title = $pk.Title })
+  } catch {
+    Send-Log "   Failed: $($_.Exception.Message)"
+    St "Failed: $($_.Exception.Message)"
+    $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $false })
+  }
+}
+
+$JobBiosDownload = {
+  try {
+    $pk = $Arg
+    $dir = Join-Path $env:USERPROFILE "Downloads\Baze-BIOS-$($pk.Version)"
+    Send-Log "Downloading BIOS $($pk.Version) ($($pk.Size)) to $dir..."
+    $out = Save-FsVerified $pk $dir
+    if (-not $out) { $Q.Enqueue(@{ T = 'bios-dl'; Ok = $false }); return }
+    Start-Process explorer.exe $out
+    Send-Log 'BIOS file is ready and the folder is open. The steps are on the Overview page.'
+    $Q.Enqueue(@{ T = 'bios-dl'; Ok = $true; Dir = $out })
+  } catch { Send-Log "BIOS download failed: $($_.Exception.Message)"; $Q.Enqueue(@{ T = 'bios-dl'; Ok = $false }) }
+}
+
+$JobWinget = {
+  try {
+    Send-Log 'Looking for winget...'
+    $wg = Get-FsWingetPath
+    if (-not $wg) { $Q.Enqueue(@{ T = 'winget'; Ok = $false }); return }
+    Send-Log 'Reading installed apps...'
+    $known = @(Get-FsInstalledIds $wg $WorkDir)
+    $Q.Enqueue(@{ T = 'winget'; Ok = $true; Path = $wg; Installed = $known })
+    # winget export misses some apps, so check the rest one by one (no --exact, so that
+    # "Google.Chrome" also matches "Google.Chrome.EXE")
+    foreach ($a in @($Arg)) {
+      if ($known -contains $a.Id) { continue }
+      Send-Log "Checking whether $($a.Name) is installed..."
+      & $wg list --id $a.Id --accept-source-agreements --disable-interactivity *> $null
+      if ($LASTEXITCODE -eq 0) { $Q.Enqueue(@{ T = 'installed'; Id = $a.Id }) }
+    }
+    Send-Log 'App check done.'
+  } catch { $Q.Enqueue(@{ T = 'winget'; Ok = $false; Text = $_.Exception.Message }) }
+}
+
+$JobWuSearch = {
+  try {
+    $Q.Enqueue(@{ T = 'wu-status'; Text = 'Searching... this can take a minute or two.' })
+    $s = New-Object -ComObject Microsoft.Update.Session
+    $s.ClientApplicationID = 'Baze'
+    $r = $s.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
+    $list = @(foreach ($u in $r.Updates) {
+      [pscustomobject]@{ Id = $u.Identity.UpdateID; Title = $u.Title; SizeMB = [math]::Round($u.MaxDownloadSize / 1MB, 1) } })
+    $Q.Enqueue(@{ T = 'wu-result'; Data = $list })
+  } catch { $Q.Enqueue(@{ T = 'wu-result'; Data = @(); Error = "Couldn't reach Windows Update: $($_.Exception.Message)" }) }
+}
+
+$JobWuInstall = {
+  try {
+    $s = New-Object -ComObject Microsoft.Update.Session
+    $s.ClientApplicationID = 'Baze'
+    $Q.Enqueue(@{ T = 'wu-status'; Text = 'Preparing...' })
+    $r = $s.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
+    $coll = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($u in $r.Updates) {
+      if ($Arg.Ids -contains $u.Identity.UpdateID) { if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$coll.Add($u) } }
+    if ($coll.Count -eq 0) { $Q.Enqueue(@{ T = 'wu-done'; Ok = 0; Fail = 0; Reboot = $false; Text = 'No matching drivers left.' }); return }
+    $Q.Enqueue(@{ T = 'wu-status'; Text = "Downloading $($coll.Count) driver(s) from Microsoft..." })
+    $dl = $s.CreateUpdateDownloader(); $dl.Updates = $coll; [void]$dl.Download()
+    $Q.Enqueue(@{ T = 'wu-status'; Text = 'Installing...' })
+    $in = $s.CreateUpdateInstaller(); $in.Updates = $coll; $res = $in.Install()
+    $ok = 0; $fail = 0
+    for ($i = 0; $i -lt $coll.Count; $i++) {
+      $rc = $res.GetUpdateResult($i).ResultCode
+      $good = ($rc -eq 2 -or $rc -eq 3)
+      if ($good) { $ok++ } else { $fail++ }
+      $Q.Enqueue(@{ T = 'wu-item'; Id = $coll.Item($i).Identity.UpdateID; Ok = $good; Title = $coll.Item($i).Title })
+    }
+    $Q.Enqueue(@{ T = 'wu-done'; Ok = $ok; Fail = $fail; Reboot = [bool]$res.RebootRequired })
+  } catch { $Q.Enqueue(@{ T = 'wu-done'; Ok = 0; Fail = 1; Reboot = $false; Text = "Failed: $($_.Exception.Message)" }) }
+}
+
+$JobApps = {
+  $n = 0; $total = @($Arg.Apps).Count
+  foreach ($a in $Arg.Apps) {
+    $n++
+    $src = if ($a.Source -eq 'msstore') { 'Microsoft Store' } else { 'winget' }
+    Send-Log "Installing $($a.Name) ($n of $total) via $src..."
+    $Q.Enqueue(@{ T = 'app'; Id = $a.Id; State = 'running' })
+    $log = Join-Path $WorkDir ('winget_' + ($a.Id -replace '[^\w\.-]', '_') + '.log')
+    $wargs = @('install', '--id', $a.Id, '--exact', '--source', $a.Source, '--silent',
+               '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+    Send-Log "   Command: winget $($wargs -join ' ')"
+    try {
+      $p = Start-Process -FilePath $Arg.Winget -ArgumentList $wargs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log
+      $code = $p.ExitCode
+    } catch { $code = -1; Add-Content -Path $log -Value $_.Exception.Message }
+    $state = switch ($code) {
+      0           { 'ok' }
+      3010        { 'ok-reboot' }
+      -1978335189 { 'already' }   # 0x8A15002B: no applicable update
+      -1978335135 { 'already' }   # 0x8A150061: already installed
+      -1978335212 { 'notfound' }  # 0x8A150014: package not found
+      default     { 'fail' }
+    }
+    $Q.Enqueue(@{ T = 'app'; Id = $a.Id; State = $state; Code = $code; Log = $log })
+  }
+  Send-Log 'All selected apps processed.'
+  $Q.Enqueue(@{ T = 'apps-done' })
+}
+
+$JobSettings = {
+  # each setting carries its own Mode: 'apply' (write new values, back up the old ones)
+  # or 'revert' (write the backed-up values, or the Windows default)
+  foreach ($s in $Arg.Settings) {
+    $revert = $s.Mode -eq 'revert'
+    Send-Log $(if ($revert) { "Turning off: $($s.Title)" } else { "Turning on: $($s.Title)" })
+    $ok = $true
+    $backup = @()
+    foreach ($it in $s.Items) {
+      try {
+        $prop = Get-ItemProperty -Path $it.Path -Name $it.Name -ErrorAction SilentlyContinue
+        $existed = $null -ne $prop
+        $old = if ($existed) { $prop.($it.Name) } else { $null }
+        $backup += @{ Path = $it.Path; Name = $it.Name; Old = $old; Existed = $existed; Type = $it.Type }
+        $shown = if ($existed) { "$old" } else { 'not set' }
+        # -ErrorAction Stop everywhere: otherwise PowerShell only warns and we'd log a false success.
+        if ($it['Remove']) {   # careful: $it.Remove would be the Hashtable .Remove() method, which is always truthy
+          if ($existed) { Remove-ItemProperty -Path $it.Path -Name $it.Name -ErrorAction Stop }
+          Send-Log "   $($it.Path -replace ':', '')\$($it.Name) removed (Windows default)   (was: $shown)"
+        } else {
+          if (-not (Test-Path $it.Path)) { New-Item -Path $it.Path -Force -ErrorAction Stop | Out-Null }
+          $type = if ($it.Type -eq 'String') { 'String' } else { 'DWord' }
+          New-ItemProperty -Path $it.Path -Name $it.Name -Value $it.Value -PropertyType $type -Force -ErrorAction Stop | Out-Null
+          Send-Log "   $($it.Path -replace ':', '')\$($it.Name) = $($it.Value)   (was: $shown)"
+        }
+      } catch { $ok = $false; Send-Log "   Failed on $($it.Name): $($_.Exception.Message)" }
+    }
+    if ($s.Key -eq 'mouse') {
+      try {
+        Add-Type -Namespace FsNative -Name Spi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SystemParametersInfo(int a, int b, int[] c, int d);' -ErrorAction SilentlyContinue
+        $vals = @(foreach ($n in 'MouseThreshold1', 'MouseThreshold2', 'MouseSpeed') { [int](Get-ItemProperty 'HKCU:\Control Panel\Mouse').$n })
+        [void][FsNative.Spi]::SystemParametersInfo(4, 0, [int[]]$vals, 3)
+        Send-Log '   Mouse setting applied immediately.'
+      } catch { }
+    }
+    $Q.Enqueue(@{ T = 'set-done'; Key = $s.Key; Ok = $ok; Title = $s.Title; Mode = $s.Mode; Backup = $backup })
+  }
+  $Q.Enqueue(@{ T = 'set-all-done' })
+}
+
+# ================================================================= user interface
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+
+$Xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Baze" Width="1180" Height="800" MinWidth="980" MinHeight="640"
+        WindowStartupLocation="CenterScreen" WindowStyle="None" ResizeMode="CanResize"
+        Background="Transparent" FontFamily="Segoe UI Variable Text, Segoe UI" Foreground="#F7F5FF"
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <!-- Rounded corners come from Windows 11 itself (DWM), which clips window and blur together -->
+  <WindowChrome.WindowChrome>
+    <WindowChrome CaptionHeight="64" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
+  </WindowChrome.WindowChrome>
+  <Window.Resources>
+    <FontFamily x:Key="Icons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+    <SolidColorBrush x:Key="Accent" Color="#7C5CFF"/>
+    <SolidColorBrush x:Key="Muted" Color="#D2CCEC"/>
+    <SolidColorBrush x:Key="Faint" Color="#A9A2CC"/>
+    <SolidColorBrush x:Key="Hair" Color="#2EFFFFFF"/>
+
+    <!-- frosted, slightly violet glass: even fill (no sheen), quiet edge, a soft shadow so it floats -->
+    <LinearGradientBrush x:Key="GlassFill" StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#36FFFFFF" Offset="0"/>
+      <GradientStop Color="#2BE6DAFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassFillStrong" StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#47FFFFFF" Offset="0"/>
+      <GradientStop Color="#3BE6DAFF" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="GlassEdge" Color="#3DFFFFFF"/>
+    <DropShadowEffect x:Key="GlassShadow" Color="#05010F" BlurRadius="42" ShadowDepth="14" Direction="270" Opacity="0.7"/>
+
+    <Style x:Key="Sheet" TargetType="Border">
+      <Setter Property="Background" Value="{StaticResource GlassFill}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource GlassEdge}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="24,8"/>
+      <Setter Property="Margin" Value="0,0,0,18"/>
+      <Setter Property="Effect" Value="{StaticResource GlassShadow}"/>
+    </Style>
+
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="{StaticResource Accent}"/>
+      <Setter Property="BorderBrush" Value="#73FFFFFF"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="20,8"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.9"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.78"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.38"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Ghost" TargetType="Button" BasedOn="{StaticResource Primary}">
+      <Setter Property="Background" Value="#24FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#59FFFFFF"/>
+      <Setter Property="Foreground" Value="#F7F5FF"/>
+      <Setter Property="FontWeight" Value="Normal"/>
+    </Style>
+    <Style x:Key="Danger" TargetType="Button" BasedOn="{StaticResource Primary}">
+      <Setter Property="Background" Value="#D9415E"/>
+    </Style>
+    <Style x:Key="Link" TargetType="Button">
+      <Setter Property="Foreground" Value="#DCD3FF"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <TextBlock x:Name="t" Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" Background="Transparent" TextDecorations="Underline"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="t" Property="Foreground" Value="White"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="t" Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="WinBtn" TargetType="Button">
+      <Setter Property="Width" Value="40"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Foreground" Value="#EDEAFF"/>
+      <Setter Property="FontFamily" Value="{StaticResource Icons}"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="Transparent" CornerRadius="4" Margin="1,0">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#26FFFFFF"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- step rail at the top: number + label, the active step is filled -->
+    <Style x:Key="Step" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="#B7B0D8"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="b" Background="Transparent" CornerRadius="6" Padding="6,5,14,5">
+              <StackPanel Orientation="Horizontal">
+                <!-- the number is set in code as a shape centred on its real outline (Tag), so it sits exactly in the middle -->
+                <Grid Width="22" Height="22" Margin="0,0,9,0">
+                  <Ellipse x:Name="num" Stroke="#73FFFFFF" StrokeThickness="1" Fill="Transparent"/>
+                  <ContentPresenter Content="{TemplateBinding Tag}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Grid>
+                <ContentPresenter VerticalAlignment="Center"/>
+              </StackPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1AFFFFFF"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource GlassFill}"/>
+                <Setter TargetName="num" Property="Fill" Value="{StaticResource Accent}"/>
+                <Setter TargetName="num" Property="Stroke" Value="#99FFFFFF"/>
+                <Setter Property="Foreground" Value="White"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- app tile: logo on top, name below, no box until hovered or selected -->
+    <Style x:Key="AppTile" TargetType="ToggleButton">
+      <Setter Property="Width" Value="126"/>
+      <Setter Property="Height" Value="118"/>
+      <Setter Property="Margin" Value="0,0,8,8"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Foreground" Value="#F7F5FF"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToggleButton">
+            <Grid>
+              <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="8"/>
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              <Border x:Name="check" Width="20" Height="20" CornerRadius="10" Background="{StaticResource Accent}" BorderBrush="#99FFFFFF" BorderThickness="1"
+                      HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,8,0" Visibility="Collapsed">
+                <TextBlock Text="&#xE73E;" FontFamily="{StaticResource Icons}" Foreground="White" FontSize="10" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource GlassFill}"/>
+                <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource GlassEdge}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource GlassFillStrong}"/>
+                <Setter TargetName="b" Property="BorderBrush" Value="#C9B8FF"/>
+                <Setter TargetName="b" Property="BorderThickness" Value="1.5"/>
+                <Setter TargetName="check" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.55"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="Switch" TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#F7F5FF"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Grid Background="Transparent">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <ContentPresenter Margin="0,0,16,0" VerticalAlignment="Center"/>
+              <Border x:Name="track" Grid.Column="1" Width="42" Height="24" CornerRadius="12" Background="#33FFFFFF" BorderBrush="#73FFFFFF" BorderThickness="1" VerticalAlignment="Center">
+                <Ellipse x:Name="thumb" Width="16" Height="16" Fill="#E4DFF8" HorizontalAlignment="Left" Margin="3,0"/>
+              </Border>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="track" Property="Background" Value="{StaticResource Accent}"/>
+                <Setter TargetName="track" Property="BorderBrush" Value="#99FFFFFF"/>
+                <Setter TargetName="thumb" Property="HorizontalAlignment" Value="Right"/>
+                <Setter TargetName="thumb" Property="Fill" Value="White"/>
+              </Trigger>
+              <!-- only the switch fades when locked, the text stays readable -->
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="track" Property="Opacity" Value="0.5"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="8"/>
+      <Setter Property="MinWidth" Value="8"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Track x:Name="PART_Track" IsDirectionReversed="True" Orientation="{TemplateBinding Orientation}">
+              <Track.Thumb>
+                <Thumb>
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb"><Border CornerRadius="4" Background="#4DFFFFFF" Margin="1,2"/></ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+            </Track>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ProgressBar">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ProgressBar">
+            <Grid>
+              <Border x:Name="PART_Track" CornerRadius="3" Background="#33FFFFFF"/>
+              <Border x:Name="PART_Indicator" CornerRadius="3" HorizontalAlignment="Left" Background="{StaticResource Accent}"/>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ToolTip">
+      <Setter Property="Background" Value="#F2221A3A"/>
+      <Setter Property="Foreground" Value="#F7F5FF"/>
+      <Setter Property="BorderBrush" Value="#66FFFFFF"/>
+      <Setter Property="Padding" Value="10,8"/>
+    </Style>
+
+    <Style x:Key="Display" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="34"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontFamily" Value="Segoe UI Variable Display, Segoe UI"/><Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="Lead" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14.5"/><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="Kicker" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="11.5"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{StaticResource Faint}"/>
+    </Style>
+    <Style x:Key="Small" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12.5"/><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+  </Window.Resources>
+
+  <!-- the window: rounded, see-through, with blur behind it (set up in code) -->
+  <Border x:Name="Frame" CornerRadius="8" BorderThickness="1">
+    <Border.BorderBrush>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0.5,1">
+        <GradientStop Color="#CCFFFFFF" Offset="0"/>
+        <GradientStop Color="#40FFFFFF" Offset="0.35"/>
+        <GradientStop Color="#59FFFFFF" Offset="1"/>
+      </LinearGradientBrush>
+    </Border.BorderBrush>
+    <Grid x:Name="Root" Opacity="0">
+      <Grid.RenderTransform><TranslateTransform x:Name="RootShift" Y="10"/></Grid.RenderTransform>
+      <Grid.RowDefinitions><RowDefinition Height="64"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+
+      <!-- top bar: wordmark, step rail, window buttons -->
+      <Grid Margin="26,0,12,0">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <Image x:Name="LogoImg" Width="24" Height="24" Margin="0,0,10,0" VerticalAlignment="Center"/>
+          <TextBlock Text="Baze" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" FontFamily="Segoe UI Variable Display, Segoe UI"/>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+          <RadioButton x:Name="NavOverview" GroupName="nav" Style="{StaticResource Step}" Tag="1" IsChecked="True" Content="Overview"/>
+          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <RadioButton x:Name="NavDrivers" GroupName="nav" Style="{StaticResource Step}" Tag="2" Content="Drivers"/>
+          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <RadioButton x:Name="NavApps" GroupName="nav" Style="{StaticResource Step}" Tag="3" Content="Apps"/>
+          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <RadioButton x:Name="NavSettings" GroupName="nav" Style="{StaticResource Step}" Tag="4" Content="Settings"/>
+          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <RadioButton x:Name="NavFinish" GroupName="nav" Style="{StaticResource Step}" Tag="5" Content="Finish"/>
+        </StackPanel>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="BtnMin" Style="{StaticResource WinBtn}" Content="&#xE921;" ToolTip="Minimise"/>
+          <Button x:Name="BtnMax" Style="{StaticResource WinBtn}" Content="&#xE922;" ToolTip="Maximise"/>
+          <Button x:Name="BtnX" Style="{StaticResource WinBtn}" Content="&#xE8BB;" ToolTip="Close"/>
+        </StackPanel>
+      </Grid>
+      <Rectangle Height="1" Fill="#26FFFFFF" VerticalAlignment="Bottom" Margin="26,0"/>
+
+      <!-- pages -->
+      <Grid Grid.Row="1">
+        <!-- 1 overview -->
+        <ScrollViewer x:Name="PageOverview" VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="56,34,56,24" MaxWidth="980">
+            <TextBlock x:Name="HeroKicker" Text="THIS PC" Style="{StaticResource Kicker}"/>
+            <TextBlock x:Name="HeroTitle" Text="Reading hardware..." Style="{StaticResource Display}" Margin="0,4,0,6"/>
+            <TextBlock x:Name="HeroSub" Style="{StaticResource Lead}" Margin="0,0,0,26"/>
+            <Border Style="{StaticResource Sheet}">
+              <StackPanel x:Name="InfoGrid"/>
+            </Border>
+            <TextBlock Text="FIRMWARE" Style="{StaticResource Kicker}" Margin="4,8,0,10"/>
+            <Border Style="{StaticResource Sheet}">
+              <StackPanel>
+                <Grid Margin="0,14,0,14">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="BIOS" FontSize="14" FontWeight="SemiBold"/>
+                  <StackPanel Grid.Column="1" Margin="0,0,16,0">
+                    <TextBlock x:Name="BiosState" Text="Checking..." FontSize="14" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="BiosDetail" Style="{StaticResource Small}" Margin="0,3,0,0"/>
+                    <Button x:Name="BtnBiosHelp" Style="{StaticResource Link}" Content="How to update the BIOS" HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed"/>
+                    <TextBlock x:Name="BiosHelp" Style="{StaticResource Small}" Margin="0,10,0,0" Visibility="Collapsed" LineHeight="20"/>
+                  </StackPanel>
+                  <Button x:Name="BtnBiosDownload" Grid.Column="2" Style="{StaticResource Primary}" Content="Download" VerticalAlignment="Top" Visibility="Collapsed"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- 2 drivers -->
+        <ScrollViewer x:Name="PageDrivers" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="56,34,56,24" MaxWidth="980">
+            <TextBlock Text="DRIVERS" Style="{StaticResource Kicker}"/>
+            <TextBlock x:Name="DrvHeadline" Text="Checking devices..." Style="{StaticResource Display}" Margin="0,4,0,6"/>
+            <TextBlock x:Name="DrvIntro" Style="{StaticResource Lead}" Margin="0,0,0,26"/>
+            <Border Style="{StaticResource Sheet}" Padding="24,10">
+              <StackPanel x:Name="DrvSteps"/>
+            </Border>
+            <StackPanel x:Name="OtherBox" Visibility="Collapsed">
+              <TextBlock Text="OTHER DEVICES WITH PROBLEMS" Style="{StaticResource Kicker}" Margin="4,8,0,10"/>
+              <Border Style="{StaticResource Sheet}" Padding="24,14">
+                <StackPanel x:Name="OtherList"/>
+              </Border>
+            </StackPanel>
+            <TextBlock Text="WINDOWS UPDATE" Style="{StaticResource Kicker}" Margin="4,8,0,10"/>
+            <Border Style="{StaticResource Sheet}" Padding="24,16">
+              <StackPanel>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="Other matching drivers from Microsoft, for example for your mouse, keyboard or headset." Style="{StaticResource Small}" FontSize="13.5" Foreground="#F7F5FF" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="BtnWuSearch" Style="{StaticResource Ghost}" Content="Search"/>
+                    <Button x:Name="BtnWuInstall" Style="{StaticResource Primary}" Content="Install selected" Margin="10,0,0,0" Visibility="Collapsed"/>
+                  </StackPanel>
+                </Grid>
+                <StackPanel x:Name="WuList" Margin="0,10,0,0"/>
+                <TextBlock x:Name="WuStatus" Style="{StaticResource Small}" Margin="0,6,0,0"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- 3 apps -->
+        <Grid x:Name="PageApps" Visibility="Collapsed">
+          <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="56,34,48,10" MaxWidth="1000">
+              <TextBlock Text="APPS" Style="{StaticResource Kicker}"/>
+              <TextBlock Text="Pick what you need." Style="{StaticResource Display}" Margin="0,4,0,6"/>
+              <TextBlock x:Name="AppsSub" Text="Everything comes from the publisher via winget or the Microsoft Store, always in the latest version." Style="{StaticResource Lead}" Margin="0,0,0,10"/>
+              <StackPanel x:Name="AppPanel"/>
+            </StackPanel>
+          </ScrollViewer>
+          <Grid Grid.Row="1" Margin="56,6,56,10">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock x:Name="SelCount" Text="Nothing selected" VerticalAlignment="Center" FontSize="13.5" Foreground="{StaticResource Muted}" MinWidth="160"/>
+            <ProgressBar x:Name="AppProgress" Grid.Column="1" Height="5" Margin="12,0,24,0" Visibility="Hidden"/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal">
+              <Button x:Name="BtnSelectNone" Style="{StaticResource Link}" Content="Clear" VerticalAlignment="Center" Margin="0,0,18,0"/>
+              <Button x:Name="BtnInstall" Style="{StaticResource Primary}" Content="Install" IsEnabled="False"/>
+            </StackPanel>
+          </Grid>
+        </Grid>
+
+        <!-- 4 settings -->
+        <Grid x:Name="PageSettings" Visibility="Collapsed">
+          <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="56,34,56,10" MaxWidth="980">
+              <TextBlock Text="WINDOWS SETTINGS" Style="{StaticResource Kicker}"/>
+              <TextBlock Text="A few sensible defaults." Style="{StaticResource Display}" Margin="0,4,0,6"/>
+              <TextBlock Text="All optional and only for your user account. Switch a setting off again and apply to undo it. The exact registry value is listed under each item." Style="{StaticResource Lead}" Margin="0,0,0,26"/>
+              <Border Style="{StaticResource Sheet}">
+                <StackPanel x:Name="SetList"/>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+          <Grid Grid.Row="1" Margin="56,6,56,10">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock x:Name="SetCount" VerticalAlignment="Center" FontSize="13.5" Foreground="{StaticResource Muted}"/>
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+              <Button x:Name="BtnExplorer" Style="{StaticResource Link}" Content="Restart Explorer" VerticalAlignment="Center" Margin="0,0,18,0" Visibility="Collapsed"
+                      ToolTip="Restarts the taskbar and File Explorer so the changes show up right away. Open Explorer windows will close."/>
+              <Button x:Name="BtnSetApply" Style="{StaticResource Primary}" Content="Apply"/>
+            </StackPanel>
+          </Grid>
+        </Grid>
+
+        <!-- 5 finish -->
+        <ScrollViewer x:Name="PageFinish" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="56,34,56,24" MaxWidth="980">
+            <TextBlock Text="FINISH" Style="{StaticResource Kicker}"/>
+            <TextBlock x:Name="FinishHeadline" Text="Here's what happened." Style="{StaticResource Display}" Margin="0,4,0,26"/>
+            <Border Style="{StaticResource Sheet}" Padding="24,16">
+              <StackPanel x:Name="FinishList"/>
+            </Border>
+            <Grid Margin="0,4,0,0">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="18"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource Sheet}" Padding="24,18">
+                <StackPanel>
+                  <TextBlock Text="Report" FontSize="15" FontWeight="SemiBold"/>
+                  <TextBlock Text="One page with your system, drivers, apps, settings and the full log." Style="{StaticResource Small}" Margin="0,4,0,14"/>
+                  <Button x:Name="BtnReport" Style="{StaticResource Ghost}" Content="Save to desktop" HorizontalAlignment="Left"/>
+                  <TextBlock x:Name="ReportState" Style="{StaticResource Small}" Margin="0,8,0,0"/>
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="2" Style="{StaticResource Sheet}" Padding="24,18">
+                <StackPanel>
+                  <TextBlock Text="Clean up" FontSize="15" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="RemovalInfo" Style="{StaticResource Small}" Margin="0,4,0,10"/>
+                  <CheckBox x:Name="ChkDeleteSelf" Style="{StaticResource Switch}" Margin="0,4" Visibility="Collapsed"/>
+                  <CheckBox x:Name="ChkReboot" Style="{StaticResource Switch}" Margin="0,4">
+                    <TextBlock Text="Restart afterwards" FontSize="13.5"/>
+                  </CheckBox>
+                  <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                    <Button x:Name="BtnRemove" Style="{StaticResource Danger}" Content="Remove Baze" Margin="0,0,14,0"/>
+                    <Button x:Name="BtnClose" Style="{StaticResource Link}" Content="Just close" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+            </Grid>
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- log drawer, opens above the status line -->
+        <Border x:Name="LogDrawer" Style="{StaticResource Sheet}" VerticalAlignment="Bottom" Margin="26,0,26,8" Padding="18,12" Height="170" Visibility="Collapsed">
+          <TextBox x:Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
+                   Foreground="#DCD6F2" FontFamily="Cascadia Mono, Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto"
+                   HorizontalScrollBarVisibility="Disabled" TextWrapping="Wrap"/>
+        </Border>
+      </Grid>
+
+      <!-- status line -->
+      <Grid Grid.Row="2" Margin="28,0,26,14" Height="28">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <Ellipse x:Name="ActDot" Width="7" Height="7" Fill="#6EE7A8" Margin="0,0,10,0" VerticalAlignment="Center"/>
+          <TextBlock x:Name="ActNow" Text="Ready" FontSize="12.5" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="760"/>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock x:Name="ModeText" FontSize="12" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="0,0,18,0"/>
+          <Button x:Name="BtnLogToggle" Style="{StaticResource Link}" Content="Show log"/>
+        </StackPanel>
+      </Grid>
+    </Grid>
+  </Border>
+</Window>
+'@
+
+function New-FsWindow {
+  [xml]$x = $Xaml
+  $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+  $map = @{}
+  foreach ($n in $x.SelectNodes("//*[@*[local-name()='Name']]")) {
+    $name = $n.Attributes | Where-Object { $_.LocalName -eq 'Name' } | Select-Object -First 1 -ExpandProperty Value
+    $map[$name] = $w.FindName($name)
+  }
+  return @{ Window = $w; Ui = $map }
+}
+
+# ================================================================= self test
+if ($SelfTest) {
+  $Q = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+  . $FsLib
+  $r = New-FsWindow
+  "UI:        OK ($($r.Ui.Count) named elements)"
+  $apps = @((Get-Content (Join-Path $AppRoot 'apps.json') -Raw -Encoding UTF8 | ConvertFrom-Json) | ForEach-Object { $_ })
+  "Apps:      $($apps.Count), logos: $(@(Get-ChildItem $IconDir -Filter *.png -ErrorAction SilentlyContinue).Count)"
+  "winget:    $(Get-FsWingetPath)"
+  "Mode:      admin=$IsAdmin  programdata-copy=$IsInstalledCopy  removable=$IsRemovable"
+  $sys = Get-FsSystemInfo
+  ''; $sys | Format-List Board, AsusSlug, BiosVersion, Cpu, CpuVendor, MainGpu, Ram, Os
+  if ($sys.BoardVendor -eq 'ASUS') { $b = Get-FsAsusBios $sys.AsusSlug; "ASUS BIOS: $($b.Version) from $($b.Date), $($b.Size), SHA-256: $([bool]$b.Sha256)" }
+  $plan = Get-FsDriverPlan $sys
+  ''; 'Driver plan:'
+  foreach ($s in $plan.Steps) {
+    "  [$($s.State)] $($s.Title) - $($s.Installed)"
+    foreach ($p in $s.Packages) { "       package: $($p.Title) | $($p.Size) | $($p.Date) | SHA-256: $([bool]$p.Sha256)" }
+    if ($s.LinkUrl) { "       link: $($s.LinkText) -> $($s.LinkUrl)" }
+  }
+  "Other problem devices: $(@($plan.Other).Count)"
+  return
+}
+
+# ================================================================= main window
+$created = New-FsWindow
+$window  = $created.Window
+$ui      = $created.Ui
+
+$BC = New-Object Windows.Media.BrushConverter
+function Br([string]$Hex) { $BC.ConvertFromString($Hex) }
+function Th([double]$l, [double]$t, [double]$r, [double]$b) { New-Object Windows.Thickness($l, $t, $r, $b) }
+function New-Text([string]$Text, [double]$Size = 13, [string]$Color = '#F7F5FF', [switch]$Bold, [switch]$Wrap) {
+  $t = New-Object Windows.Controls.TextBlock
+  $t.Text = $Text; $t.FontSize = $Size; $t.Foreground = (Br $Color)
+  if ($Bold) { $t.FontWeight = [Windows.FontWeights]::SemiBold }
+  if ($Wrap) { $t.TextWrapping = 'Wrap' }
+  $t
+}
+function New-Hair { $r = New-Object Windows.Shapes.Rectangle; $r.Height = 1; $r.Fill = Br '#2EFFFFFF'; $r }
+function New-Glyph([string]$Text, [double]$Height, [string]$Font = 'Segoe UI') {
+  # Text turned into a shape and centred on its actual outline. Plain text centring is off by a pixel or two
+  # in small circles because of the font's built-in spacing above and below the letters.
+  $tf = [Windows.Media.Typeface]::new([Windows.Media.FontFamily]::new($Font), [Windows.FontStyles]::Normal, [Windows.FontWeights]::SemiBold, [Windows.FontStretches]::Normal)
+  $ft = [Windows.Media.FormattedText]::new($Text, [Globalization.CultureInfo]::InvariantCulture, [Windows.FlowDirection]::LeftToRight, $tf, 64.0, [Windows.Media.Brushes]::White, 1.0)
+  $p = New-Object Windows.Shapes.Path
+  $p.Data = $ft.BuildGeometry([Windows.Point]::new(0, 0))
+  $p.Stretch = 'Uniform'; $p.Height = $Height
+  $p.HorizontalAlignment = 'Center'; $p.VerticalAlignment = 'Center'
+  $p
+}
+function New-Btn([string]$Text, [string]$Style = 'Primary') {
+  $b = New-Object Windows.Controls.Button
+  $b.Content = $Text; $b.Style = $window.FindResource($Style)
+  $b
+}
+function New-Tag([string]$Text, [string]$Fg) {
+  # small status label: a coloured dot plus text, no box
+  $sp = New-Object Windows.Controls.StackPanel; $sp.Orientation = 'Horizontal'; $sp.Margin = Th 12 0 0 0; $sp.VerticalAlignment = 'Center'
+  $d = New-Object Windows.Shapes.Ellipse; $d.Width = 6; $d.Height = 6; $d.Fill = Br $Fg; $d.Margin = Th 0 1 6 0; $d.VerticalAlignment = 'Center'
+  [void]$sp.Children.Add($d); [void]$sp.Children.Add((New-Text $Text 12 $Fg))
+  $sp
+}
+function Open-Url([string]$Url) { if ($Url) { Write-FsLog "Opening in browser: $Url"; Start-Process explorer.exe $Url } }
+
+$C_OK = '#6EE7A8'; $C_WARN = '#F6C453'; $C_BAD = '#FF8A9A'; $C_MUTED = '#D2CCEC'; $C_FAINT = '#A9A2CC'
+
+$Queue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+$Jobs  = New-Object System.Collections.ArrayList
+$Cards = @{}
+$script:WingetPath  = $null
+$script:SysInfo     = $null
+$script:Plan        = $null
+$script:BiosLatest  = $null
+$script:AppsRunning = $false
+$script:DrvRunning  = $false
+$script:WuChecks    = @()
+$script:PkgUi       = @{}
+$script:SetUi       = @{}
+$script:Result = @{ AppsOk = (New-Object System.Collections.ArrayList); AppsFail = (New-Object System.Collections.ArrayList)
+                    Drivers = (New-Object System.Collections.ArrayList); WuOk = 0; WuFail = 0
+                    Reverted = (New-Object System.Collections.ArrayList); Reboot = $false }
+
+function Show-Log([bool]$Open) {
+  $ui.LogDrawer.Visibility = $(if ($Open) { 'Visible' } else { 'Collapsed' })
+  $ui.BtnLogToggle.Content = $(if ($Open) { 'Hide log' } else { 'Show log' })
+}
+
+function Start-FsJob([string]$Name, [scriptblock]$Code, $Arg) {
+  $rs = [runspacefactory]::CreateRunspace()
+  $rs.ApartmentState = 'STA'
+  $rs.Open()
+  $rs.SessionStateProxy.SetVariable('Q', $Queue)
+  $rs.SessionStateProxy.SetVariable('Arg', $Arg)
+  $rs.SessionStateProxy.SetVariable('WorkDir', $WorkDir)
+  $ps = [powershell]::Create()
+  $ps.Runspace = $rs
+  [void]$ps.AddScript($FsLib.ToString() + "`n" + $Code.ToString())
+  [void]$Jobs.Add(@{ Name = $Name; PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() })
+  Write-FsLog "Start: $Name" -FileOnly
+  # anything that changes the PC opens the log, so every step stays visible
+  if ($Name -in 'apps', 'drv-install', 'wu-install', 'settings', 'bios-dl') { Show-Log $true }
+}
+function Test-FsJob([string]$Name) { @($Jobs | Where-Object { $_.Name -eq $Name }).Count -gt 0 }
+
+# ---------------------------------------------------------------- overview
+function Add-SpecRow([string]$Label, [string]$Value, [string]$Note, [bool]$Last) {
+  $g = New-Object Windows.Controls.Grid; $g.Margin = Th 0 13 0 13
+  $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength(170)
+  $c1 = New-Object Windows.Controls.ColumnDefinition
+  $g.ColumnDefinitions.Add($c0); $g.ColumnDefinitions.Add($c1)
+  [void]$g.Children.Add((New-Text $Label 13.5 $C_FAINT))
+  $sp = New-Object Windows.Controls.StackPanel; [Windows.Controls.Grid]::SetColumn($sp, 1)
+  [void]$sp.Children.Add((New-Text $Value 14 '#FFFFFF' -Wrap))
+  if ($Note) { $n = New-Text $Note 12.5 $C_WARN -Wrap; $n.Margin = Th 0 3 0 0; [void]$sp.Children.Add($n) }
+  [void]$g.Children.Add($sp)
+  [void]$ui.InfoGrid.Children.Add($g)
+  if (-not $Last) { [void]$ui.InfoGrid.Children.Add((New-Hair)) }
+}
+
+function Show-SysInfo($i) {
+  $script:SysInfo = $i
+  $ui.HeroTitle.Text = $i.Board
+  $ui.HeroSub.Text = (@($i.Cpu, $i.MainGpu, $i.RamShort) | Where-Object { $_ }) -join '   /   '
+  $ui.InfoGrid.Children.Clear()
+  Start-FsFade $ui.InfoGrid 0.25 1 300; Start-FsFade $ui.HeroTitle 0.25 1 300; Start-FsFade $ui.HeroSub 0 1 300
+  Add-SpecRow 'Motherboard' $i.Board $null $false
+  Add-SpecRow 'BIOS' $i.Bios $null $false
+  Add-SpecRow 'Processor' $i.Cpu $null $false
+  Add-SpecRow 'Graphics' ($i.Gpu -replace "`n", ', ') $i.GpuNote $false
+  Add-SpecRow 'Memory' $i.Ram $i.RamNote $false
+  Add-SpecRow 'Windows' $i.Os $null $true
+  Write-FsLog "System: $($i.Board) | BIOS $($i.Bios) | $($i.Cpu) | $($i.Ram)"
+  Start-FsJob 'drivers' $JobDrivers $i
+}
+
+$BiosHelpText = @'
+1.  Format a USB stick as FAT32 (right-click it in File Explorer > Format > FAT32).
+2.  Copy the .CAP file from the opened folder to the root of the stick.
+3.  Restart the PC and press Delete during start-up to open the BIOS.
+4.  Press F7 for Advanced Mode, open the Tool tab, choose ASUS EZ Flash 3 and pick the file on the stick.
+5.  Don't turn the PC off during the update. It restarts a few times on its own.
+6.  The update resets all BIOS settings, so turn EXPO/DOCP for your memory back on afterwards.
+'@
+
+function Show-Bios($m) {
+  $i = $script:SysInfo
+  if ($m.Error -or -not $m.Latest) {
+    $ui.BiosState.Text = "Version $($i.BiosVersion)"
+    $ui.BiosDetail.Text = $(if ($m.Error) { $m.Error } else { 'No data from the manufacturer.' })
+    return
+  }
+  $l = $m.Latest
+  $script:BiosLatest = $l
+  $cur = 0; $new = 0
+  $comparable = [int]::TryParse($i.BiosVersion, [ref]$cur) -and [int]::TryParse($l.Version, [ref]$new)
+  if ($comparable -and $new -gt $cur) {
+    $ui.BiosState.Text = "Update available: $($i.BiosVersion) to $($l.Version)"
+    $ui.BiosState.Foreground = Br $C_WARN
+    $ui.BiosDetail.Text = "Released $($l.Date), $($l.Size). Usually improves stability and memory compatibility. The file is checked against its SHA-256 hash before it's unpacked."
+    $ui.BtnBiosDownload.Visibility = 'Visible'
+    $ui.BtnBiosHelp.Visibility = 'Visible'
+    Write-FsLog "BIOS: installed $($i.BiosVersion), ASUS has $($l.Version) from $($l.Date)."
+  } else {
+    $ui.BiosState.Text = "Up to date (version $($i.BiosVersion))"
+    $ui.BiosState.Foreground = Br $C_OK
+    $ui.BiosDetail.Text = "Latest from ASUS: $($l.Version), released $($l.Date)."
+  }
+  $ui.BiosHelp.Text = $BiosHelpText
+}
+
+# ---------------------------------------------------------------- drivers (timeline)
+function Show-Drivers($plan) {
+  $script:Plan = $plan
+  $ui.DrvSteps.Children.Clear()
+  $script:PkgUi = @{}
+  $steps = @($plan.Steps)
+  $open = @($steps | Where-Object { $_.State -ne 'ok' }).Count
+  $ui.DrvHeadline.Text = if ($open -eq 0) { 'All set.' } elseif ($open -eq 1) { '1 thing left to do.' } else { "$open things left to do." }
+  $intro = if ($open -eq 0) { 'Every important driver is installed.' } else { 'Work from top to bottom; the order matters.' }
+  if ($plan.IsAsus) { $intro += ' Packages come straight from ASUS and are checked against their SHA-256 hash before they run.' }
+  elseif ($plan.AsusError) { $intro += " (ASUS lookup failed: $($plan.AsusError))" }
+  elseif ($script:SysInfo.BoardVendor -ne 'ASUS') { $intro += " There's no direct download for your board yet, so the buttons open the manufacturer's driver page." }
+  $ui.DrvIntro.Text = $intro
+
+  $n = 0
+  foreach ($s in $steps) {
+    $n++
+    $last = $n -eq $steps.Count
+    $row = New-Object Windows.Controls.Grid
+    $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength(48)
+    $c1 = New-Object Windows.Controls.ColumnDefinition
+    $c2 = New-Object Windows.Controls.ColumnDefinition; $c2.Width = [Windows.GridLength]::Auto
+    $row.ColumnDefinitions.Add($c0); $row.ColumnDefinitions.Add($c1); $row.ColumnDefinitions.Add($c2)
+
+    # timeline: a dot per step, joined by a thin line
+    $rail = New-Object Windows.Controls.Grid
+    if (-not $last) {
+      $line = New-Object Windows.Shapes.Rectangle; $line.Width = 1; $line.Fill = Br '#40FFFFFF'; $line.HorizontalAlignment = 'Left'; $line.Margin = Th 13 51 0 0   # starts below the circle (top 18 + 27 + gap)
+      [void]$rail.Children.Add($line)
+    }
+    $dot = New-Object Windows.Controls.Border
+    $dot.Width = 27; $dot.Height = 27; $dot.CornerRadius = New-Object Windows.CornerRadius(14); $dot.VerticalAlignment = 'Top'; $dot.HorizontalAlignment = 'Left'
+    $dot.BorderThickness = Th 1 1 1 1; $dot.Margin = Th 0 18 0 0
+    if ($s.State -eq 'ok') {
+      $dot.Background = Br '#2E6EE7A8'; $dot.BorderBrush = Br '#996EE7A8'
+      $t = New-Glyph ([string][char]0xE73E) 8.5 'Segoe Fluent Icons, Segoe MDL2 Assets'; $t.Fill = Br $C_OK
+    } else {
+      $dot.Background = $window.FindResource('Accent'); $dot.BorderBrush = Br '#99FFFFFF'
+      $t = New-Glyph "$n" 9.5; $t.Fill = Br '#FFFFFF'
+    }
+    $dot.Child = $t
+    [void]$rail.Children.Add($dot)
+    [void]$row.Children.Add($rail)
+
+    $sp = New-Object Windows.Controls.StackPanel; $sp.Margin = Th 0 18 0 18
+    [Windows.Controls.Grid]::SetColumn($sp, 1)
+    $head = New-Object Windows.Controls.WrapPanel
+    [void]$head.Children.Add((New-Text $s.Title 15.5 '#FFFFFF' -Bold))
+    switch ($s.State) {
+      'ok'      { [void]$head.Children.Add((New-Tag 'Done' $C_OK)) }
+      'generic' { [void]$head.Children.Add((New-Tag 'Generic Windows driver' $C_WARN)) }
+      default   { [void]$head.Children.Add((New-Tag 'Driver missing' $C_BAD)) }
+    }
+    [void]$sp.Children.Add($head)
+    $why = New-Text $s.Why 13 $C_MUTED -Wrap; $why.Margin = Th 0 5 0 0; [void]$sp.Children.Add($why)
+    $meta = @()
+    if (@($s.Devices).Count) { $meta += (@($s.Devices) -join ', ') }
+    if ($s.Installed) { $meta += $s.Installed }
+    if ($meta.Count) { $mt = New-Text ($meta -join "`n") 12 $C_FAINT -Wrap; $mt.Margin = Th 0 6 0 0; [void]$sp.Children.Add($mt) }
+
+    foreach ($p in @($s.Packages)) {
+      $pg = New-Object Windows.Controls.Grid; $pg.Margin = Th 0 12 0 0
+      $pc0 = New-Object Windows.Controls.ColumnDefinition; $pc1 = New-Object Windows.Controls.ColumnDefinition; $pc1.Width = [Windows.GridLength]::Auto
+      $pg.ColumnDefinitions.Add($pc0); $pg.ColumnDefinitions.Add($pc1)
+      $bar = New-Object Windows.Controls.Border; $bar.BorderBrush = Br '#5CFFFFFF'; $bar.BorderThickness = Th 2 0 0 0; $bar.Padding = Th 12 2 0 2
+      $bsp = New-Object Windows.Controls.StackPanel
+      [void]$bsp.Children.Add((New-Text $p.Title 13 '#FFFFFF' -Wrap))
+      $shaTxt = if ($p.Sha256) { 'hash checked before it runs' } else { 'no hash provided' }
+      [void]$bsp.Children.Add((New-Text "ASUS  /  version $($p.Version)  /  $($p.Size)  /  $($p.Date)  /  $shaTxt" 11.5 $C_FAINT -Wrap))
+      $det = New-Text "Source: $($p.Url)`nSHA-256: $(if ($p.Sha256) { $p.Sha256 } else { '-' })" 11 $C_FAINT -Wrap
+      $det.FontFamily = New-Object Windows.Media.FontFamily('Cascadia Mono, Consolas'); $det.Margin = Th 0 6 0 0; $det.Visibility = 'Collapsed'
+      $lnk = New-Btn 'Details' 'Link'; $lnk.Margin = Th 0 5 0 0; $lnk.HorizontalAlignment = 'Left'; $lnk.FontSize = 11.5; $lnk.Tag = $det
+      $lnk.Add_Click({ $d = $this.Tag; if ($d.Visibility -eq 'Visible') { $d.Visibility = 'Collapsed' } else { $d.Visibility = 'Visible' } })
+      [void]$bsp.Children.Add($lnk); [void]$bsp.Children.Add($det)
+      $stt = New-Text '' 12 '#DCD3FF' -Wrap; $stt.Margin = Th 0 6 0 0; $stt.Visibility = 'Collapsed'
+      [void]$bsp.Children.Add($stt)
+      $bar.Child = $bsp
+      [void]$pg.Children.Add($bar)
+      $btn = if ($s.State -eq 'ok') { New-Btn 'Reinstall' 'Ghost' } else { New-Btn 'Install' 'Primary' }
+      $btn.VerticalAlignment = 'Center'; $btn.Margin = Th 16 0 0 0
+      [Windows.Controls.Grid]::SetColumn($btn, 1)
+      $btn.IsEnabled = $IsAdmin -and -not $script:DrvRunning
+      if (-not $IsAdmin) { $btn.ToolTip = 'Start Baze with administrator rights (Start.cmd) to install drivers.' }
+      $btn.Tag = @{ Key = $s.Key; Pkg = $p }
+      $btn.Add_Click({
+        $t = $this.Tag
+        $script:DrvRunning = $true
+        foreach ($u in $script:PkgUi.Values) { $u.Button.IsEnabled = $false }
+        $u = $script:PkgUi["$($t.Key)|$($t.Pkg.FileName)"]; $u.Status.Visibility = 'Visible'; $u.Status.Text = 'Starting...'
+        Start-FsJob 'drv-install' $JobDriverInstall @{ Key = $t.Key; Pkg = $t.Pkg }
+      })
+      [void]$pg.Children.Add($btn)
+      [void]$sp.Children.Add($pg)
+      $script:PkgUi["$($s.Key)|$($p.FileName)"] = @{ Button = $btn; Status = $stt }
+    }
+    [void]$row.Children.Add($sp)
+
+    if ($s.LinkUrl) {
+      $lb = New-Btn $s.LinkText 'Ghost'; $lb.VerticalAlignment = 'Top'; $lb.Margin = Th 16 18 0 0; $lb.Tag = $s.LinkUrl
+      $lb.ToolTip = $s.LinkUrl
+      $lb.Add_Click({ Open-Url $this.Tag })
+      [Windows.Controls.Grid]::SetColumn($lb, 2)
+      [void]$row.Children.Add($lb)
+    }
+    [void]$ui.DrvSteps.Children.Add($row)
+  }
+
+  $ui.OtherList.Children.Clear()
+  $other = @($plan.Other)
+  $ui.OtherBox.Visibility = $(if ($other.Count) { 'Visible' } else { 'Collapsed' })
+  foreach ($d in $other) {
+    $sp = New-Object Windows.Controls.StackPanel; $sp.Margin = Th 0 0 0 10
+    [void]$sp.Children.Add((New-Text $d.Name 14 '#FFFFFF' -Bold))
+    [void]$sp.Children.Add((New-Text "Chip: $($d.Vendor)  /  $($d.Problem)" 12 $C_MUTED -Wrap))
+    $sp.ToolTip = $d.InstanceId
+    [void]$ui.OtherList.Children.Add($sp)
+  }
+}
+
+function Show-WuResult($m) {
+  $ui.WuList.Children.Clear()
+  $script:WuChecks = @()
+  $ui.BtnWuSearch.IsEnabled = $true
+  $ui.BtnWuSearch.Content = 'Search again'
+  if ($m.Error) { $ui.WuStatus.Text = $m.Error; $ui.WuStatus.Foreground = Br $C_BAD; return }
+  $list = @($m.Data)
+  if ($list.Count -eq 0) {
+    $ui.WuStatus.Text = 'Nothing else to install from Windows Update.'
+    $ui.WuStatus.Foreground = Br $C_OK
+    $ui.BtnWuInstall.Visibility = 'Collapsed'
+    return
+  }
+  foreach ($u in $list) {
+    $cb = New-Object Windows.Controls.CheckBox
+    $cb.Style = $window.FindResource('Switch'); $cb.Margin = Th 0 6 0 6
+    $cb.Content = New-Text "$($u.Title)   ($($u.SizeMB) MB)" 13 '#F7F5FF' -Wrap
+    $cb.Tag = $u.Id
+    $cb.IsChecked = $true
+    [void]$ui.WuList.Children.Add($cb)
+    $script:WuChecks += $cb
+  }
+  $ui.WuStatus.Text = "Found $($list.Count) driver(s)."
+  $ui.WuStatus.Foreground = Br $C_MUTED
+  $ui.BtnWuInstall.Visibility = 'Visible'
+  $ui.BtnWuInstall.IsEnabled = $IsAdmin
+  if (-not $IsAdmin) { $ui.WuStatus.Text += ' Installing needs administrator rights.' }
+}
+
+# ---------------------------------------------------------------- apps (logo grid)
+$CatOrder = @('Browsers', 'Chat', 'Gaming', 'Peripherals', 'Music & video', 'Productivity', 'Tools')
+
+function Update-SelCount {
+  $n = @($Cards.Values | Where-Object { $_.Toggle.IsChecked -and $_.Toggle.IsEnabled }).Count
+  $ui.SelCount.Text = if ($n -eq 0) { 'Nothing selected' } elseif ($n -eq 1) { '1 app selected' } else { "$n apps selected" }
+  $ui.BtnInstall.Content = if ($n -gt 1) { "Install $n apps" } else { 'Install' }
+  $ui.BtnInstall.IsEnabled = ($n -gt 0 -and $script:WingetPath -and $IsAdmin -and -not $script:AppsRunning)
+  $ui.BtnSelectNone.IsEnabled = ($n -gt 0 -and -not $script:AppsRunning)
+}
+
+function Set-CardStatus($Card, [string]$Text, [string]$Color) {
+  $Card.Status.Text = $Text
+  $Card.Status.Foreground = Br $Color
+}
+
+function Get-FsIcon([string]$Id) {
+  $f = Join-Path $IconDir (($Id -replace '[^\w\.-]', '_') + '.png')
+  if (-not (Test-Path $f)) { return $null }
+  try {
+    $bi = New-Object Windows.Media.Imaging.BitmapImage
+    $bi.BeginInit(); $bi.UriSource = New-Object Uri($f); $bi.CacheOption = 'OnLoad'; $bi.EndInit(); $bi.Freeze()
+    $bi
+  } catch { $null }
+}
+
+function Build-AppCards {
+  $apps = @((Get-Content (Join-Path $AppRoot 'apps.json') -Raw -Encoding UTF8 | ConvertFrom-Json) | ForEach-Object { $_ })
+  $cats = @($CatOrder) + @($apps | ForEach-Object { $_.Category } | Where-Object { $CatOrder -notcontains $_ } | Select-Object -Unique)
+  foreach ($cat in $cats) {
+    $inCat = @($apps | Where-Object { $_.Category -eq $cat })
+    if ($inCat.Count -eq 0) { continue }
+    $h = New-Text $cat.ToUpper() 11.5 $C_FAINT -Bold
+    $h.Margin = Th 6 22 0 6
+    [void]$ui.AppPanel.Children.Add($h)
+    $wp = New-Object Windows.Controls.WrapPanel
+    foreach ($a in $inCat) {
+      $tb = New-Object Windows.Controls.Primitives.ToggleButton
+      $tb.Style = $window.FindResource('AppTile')
+      $tb.Tag = $a.Id
+      $col = New-Object Windows.Controls.StackPanel; $col.HorizontalAlignment = 'Center'
+      $icon = Get-FsIcon $a.Id
+      if ($icon) {
+        $img = New-Object Windows.Controls.Image
+        $img.Source = $icon; $img.Width = 44; $img.Height = 44; $img.HorizontalAlignment = 'Center'
+        [Windows.Media.RenderOptions]::SetBitmapScalingMode($img, 'HighQuality')
+        [void]$col.Children.Add($img)
+      } else {
+        $mono = New-Text ($a.Name.Substring(0, 2)) 18 '#FFFFFF' -Bold; $mono.HorizontalAlignment = 'Center'; $mono.Height = 44; $mono.Padding = Th 0 10 0 0
+        [void]$col.Children.Add($mono)
+      }
+      $name = New-Text $a.Name 12.5 '#FFFFFF' -Bold
+      $name.HorizontalAlignment = 'Center'; $name.TextAlignment = 'Center'; $name.MaxWidth = 112; $name.TextTrimming = 'CharacterEllipsis'; $name.Margin = Th 0 10 0 0
+      $initial = if ($a.Sub) { $a.Sub } elseif ($a.Source -eq 'msstore') { 'Microsoft Store' } else { '' }
+      $status = New-Text $initial 10.5 $C_FAINT
+      $status.HorizontalAlignment = 'Center'; $status.TextAlignment = 'Center'; $status.MaxWidth = 116; $status.TextTrimming = 'CharacterEllipsis'; $status.Margin = Th 0 1 0 0
+      [void]$col.Children.Add($name); [void]$col.Children.Add($status)
+      $tb.Content = $col
+      $srcText = if ($a.Source -eq 'msstore') { 'Microsoft Store' } else { "winget (Microsoft's package repository)" }
+      $tip = "$($a.Name)`nSource: $srcText`nPackage ID: $($a.Id)`nAlways installs the latest version from the publisher."
+      if ($a.Note) { $tip += "`n`n$($a.Note)" }
+      $tb.ToolTip = $tip
+      $tb.Add_Checked({ Update-SelCount })
+      $tb.Add_Unchecked({ Update-SelCount })
+      [void]$wp.Children.Add($tb)
+      $Cards[$a.Id] = @{ Toggle = $tb; Status = $status; App = $a }
+    }
+    [void]$ui.AppPanel.Children.Add($wp)
+  }
+}
+
+function Set-AppState($m) {
+  $c = $Cards[$m.Id]
+  if (-not $c) { return }
+  $name = $c.App.Name
+  switch ($m.State) {
+    'running'   { Set-CardStatus $c 'Installing...' '#DCD3FF'; return }
+    'ok'        { Set-CardStatus $c 'Installed' $C_OK; [void]$script:Result.AppsOk.Add($name) }
+    'ok-reboot' { Set-CardStatus $c 'Restart needed' $C_OK; [void]$script:Result.AppsOk.Add($name); $script:Result.Reboot = $true }
+    'already'   { Set-CardStatus $c 'Already installed' $C_OK; [void]$script:Result.AppsOk.Add($name) }
+    'notfound'  { Set-CardStatus $c 'Not found' $C_BAD; [void]$script:Result.AppsFail.Add($name) }
+    default     { Set-CardStatus $c "Failed ($($m.Code))" $C_BAD; [void]$script:Result.AppsFail.Add($name) }
+  }
+  Write-FsLog "   Result for $($name): $($c.Status.Text) (exit code $($m.Code))"
+  if ($m.State -notin 'ok', 'ok-reboot', 'already') { Write-FsLog "   Full winget output: $($m.Log)" }
+  $c.Toggle.IsChecked = $false
+  if ($m.State -in 'ok', 'ok-reboot', 'already') { $c.Toggle.IsEnabled = $false } else { $c.Toggle.IsEnabled = $true }
+  $ui.AppProgress.Value += 1
+}
+
+# ---------------------------------------------------------------- Windows settings (list)
+$ExpAdv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+$Cdm    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+$WinSettings = @(
+  @{ Key = 'ext'; Title = 'Show file extensions'; Default = $true
+     Desc = 'Shows endings like .exe or .pdf, which makes disguised files such as invoice.pdf.exe easy to spot.'
+     Items = @(@{ Path = $ExpAdv; Name = 'HideFileExt'; Value = 0; WinDefault = 1 }) }
+  @{ Key = 'mouse'; Title = 'Turn off mouse acceleration'; Default = $true
+     Desc = 'The pointer moves the same distance no matter how fast you move the mouse. Most players prefer this.'
+     Items = @(@{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseSpeed'; Value = '0'; Type = 'String'; WinDefault = '1' },
+               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseThreshold1'; Value = '0'; Type = 'String'; WinDefault = '6' },
+               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseThreshold2'; Value = '0'; Type = 'String'; WinDefault = '10' }) }
+  @{ Key = 'startads'; Title = 'No ads or suggestions in Start'; Default = $true
+     Desc = 'Hides app recommendations and promotions in the Start menu.'
+     Items = @(@{ Path = $Cdm; Name = 'SystemPaneSuggestionsEnabled'; Value = 0; WinDefault = 1 },
+               @{ Path = $Cdm; Name = 'SubscribedContent-338388Enabled'; Value = 0; WinDefault = 1 },
+               @{ Path = $ExpAdv; Name = 'Start_IrisRecommendations'; Value = 0; WinDefault = $null }) }
+  @{ Key = 'tips'; Title = 'No tips or promo notifications'; Default = $true
+     Desc = 'Stops tips, the welcome pages after updates and promotional notifications.'
+     Items = @(@{ Path = $Cdm; Name = 'SubscribedContent-338389Enabled'; Value = 0; WinDefault = 1 },
+               @{ Path = $Cdm; Name = 'SubscribedContent-310093Enabled'; Value = 0; WinDefault = 1 },
+               @{ Path = $Cdm; Name = 'SoftLandingEnabled'; Value = 0; WinDefault = 1 }) }
+  @{ Key = 'gamemode'; Title = 'Game Mode on'; Default = $true
+     Desc = 'Windows prioritises the running game and holds back things like update installs.'
+     Items = @(@{ Path = 'HKCU:\Software\Microsoft\GameBar'; Name = 'AutoGameModeEnabled'; Value = 1; WinDefault = $null }) }
+  @{ Key = 'bing'; Title = 'No web results in Windows search'; Default = $false; NeedsAdmin = $true
+     Desc = 'Taskbar search only finds files, apps and settings on this PC. Needs administrator rights.'
+     Items = @(@{ Path = 'HKCU:\Software\Policies\Microsoft\Windows\Explorer'; Name = 'DisableSearchBoxSuggestions'; Value = 1; WinDefault = $null }) }
+  @{ Key = 'hidden'; Title = 'Show hidden files'; Default = $false
+     Desc = 'Also shows hidden folders such as AppData in File Explorer.'
+     Items = @(@{ Path = $ExpAdv; Name = 'Hidden'; Value = 1; WinDefault = 2 }) }
+  @{ Key = 'dark'; Title = 'Dark mode'; Default = $false
+     Desc = 'Switches Windows and apps to dark colours.'
+     Items = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'AppsUseLightTheme'; Value = 0; WinDefault = 1 },
+               @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'SystemUsesLightTheme'; Value = 0; WinDefault = 1 }) }
+  @{ Key = 'taskleft'; Title = 'Left-aligned taskbar'; Default = $false
+     Desc = 'Puts the Start button and taskbar icons on the left, like Windows 10.'
+     Items = @(@{ Path = $ExpAdv; Name = 'TaskbarAl'; Value = 0; WinDefault = $null }) }
+)
+# WinDefault = $null means Windows doesn't set this value by default, so undo removes it.
+
+# backups of the previous values (survive a Baze restart, deleted on clean-up)
+$SetBackupFile = Join-Path $WorkDir 'settings-backup.json'
+$script:SetBackup = @{}
+try {
+  if (Test-Path $SetBackupFile) {
+    $j = Get-Content $SetBackupFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($p in $j.PSObject.Properties) { $script:SetBackup[$p.Name] = @($p.Value) }
+  }
+} catch { }
+function Save-FsSetBackup { try { [IO.File]::WriteAllText($SetBackupFile, ($script:SetBackup | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($true))) } catch { } }
+function Get-FsChangedSettings { @($WinSettings | Where-Object { $script:SetBackup.ContainsKey($_.Key) } | ForEach-Object { $_.Title }) }
+
+function Get-FsRegValue($It) {
+  $p = Get-ItemProperty -Path $It.Path -Name $It.Name -ErrorAction SilentlyContinue
+  if ($null -eq $p) { return $null }
+  $p.($It.Name)
+}
+function Test-FsSetting($Def) {
+  foreach ($it in $Def.Items) { if ("$(Get-FsRegValue $it)" -ne "$($it.Value)") { return $false } }
+  $true
+}
+function Test-FsWinDefault($Def) {
+  foreach ($it in $Def.Items) {
+    $cur = Get-FsRegValue $it
+    if ($null -eq $it.WinDefault) { if ($null -ne $cur) { return $false } }
+    elseif ("$cur" -ne "$($it.WinDefault)") { return $false }
+  }
+  $true
+}
+function Get-FsRevertItems($Def) {
+  # prefer the backed-up values, fall back to the Windows default
+  $bk = $script:SetBackup[$Def.Key]
+  if ($bk) {
+    return @(foreach ($b in $bk) {
+      if ($b.Existed) { @{ Path = $b.Path; Name = $b.Name; Value = $b.Old; Type = $b.Type } }
+      else { @{ Path = $b.Path; Name = $b.Name; Remove = $true } } })
+  }
+  @(foreach ($it in $Def.Items) {
+    if ($null -eq $it.WinDefault) { @{ Path = $it.Path; Name = $it.Name; Remove = $true } }
+    else { @{ Path = $it.Path; Name = $it.Name; Value = $it.WinDefault; Type = $it.Type } } })
+}
+
+function Build-Settings {
+  $ui.SetList.Children.Clear()
+  $script:SetUi = @{}
+  $i = 0
+  foreach ($d in $WinSettings) {
+    $i++
+    $done = Test-FsSetting $d
+    $locked = $d.NeedsAdmin -and -not $IsAdmin
+
+    $sp = New-Object Windows.Controls.StackPanel
+    $hd = New-Object Windows.Controls.WrapPanel
+    [void]$hd.Children.Add((New-Text $d.Title 14.5 '#FFFFFF' -Bold))
+    if ($done) { [void]$hd.Children.Add((New-Tag 'Active' $C_OK)) }
+    if ($locked) { [void]$hd.Children.Add((New-Tag 'Needs admin' $C_WARN)) }
+    [void]$sp.Children.Add($hd)
+    $ds = New-Text $d.Desc 12.5 $C_MUTED -Wrap; $ds.Margin = Th 0 3 0 0; [void]$sp.Children.Add($ds)
+    $chg = ($d.Items | ForEach-Object { "$($_.Path -replace ':', '')\$($_.Name) = $($_.Value)" }) -join "`n"
+    $ct = New-Text $chg 10.5 $C_FAINT -Wrap
+    $ct.FontFamily = New-Object Windows.Media.FontFamily('Cascadia Mono, Consolas'); $ct.Margin = Th 0 6 0 0
+    [void]$sp.Children.Add($ct)
+
+    $cb = New-Object Windows.Controls.CheckBox
+    $cb.Style = $window.FindResource('Switch')
+    $cb.Content = $sp
+    # the switch shows the current state; switching an active setting off undoes it on Apply
+    $cb.IsChecked = $done -or ($d.Default -and -not $locked)
+    $cb.IsEnabled = -not $locked
+    if ($done) {
+      $cb.ToolTip = $(if ($script:SetBackup[$d.Key]) { 'Switch off and apply to restore the values from before Baze.' } else { 'Switch off and apply to reset this to the Windows default.' })
+    }
+    $cb.Add_Checked({ Update-SetCount }); $cb.Add_Unchecked({ Update-SetCount })
+
+    $row = New-Object Windows.Controls.Grid; $row.Margin = Th 0 16 0 16
+    [void]$row.Children.Add($cb)
+    [void]$ui.SetList.Children.Add($row)
+    if ($i -lt $WinSettings.Count) { [void]$ui.SetList.Children.Add((New-Hair)) }
+    $script:SetUi[$d.Key] = @{ Check = $cb; Def = $d; Done = $done }
+  }
+  Update-SetCount
+}
+
+function Get-FsSettingChanges {
+  # every switch whose position differs from the current state: on = apply, off = undo
+  @($script:SetUi.Values | Where-Object { $_.Check.IsEnabled -and ([bool]$_.Check.IsChecked -ne [bool]$_.Done) })
+}
+function Update-SetCount {
+  $ch = @(Get-FsSettingChanges)
+  $n = $ch.Count
+  $off = @($ch | Where-Object { $_.Done }).Count
+  $ui.SetCount.Text = if ($n -eq 0) { 'No changes' } elseif ($off -eq 0) { "$n to turn on" } elseif ($off -eq $n) { "$n to turn off" } else { "$($n - $off) to turn on, $off to turn off" }
+  $ui.BtnSetApply.Content = if ($n -gt 1) { "Apply $n changes" } else { 'Apply' }
+  $ui.BtnSetApply.IsEnabled = ($n -gt 0 -and -not (Test-FsJob 'settings'))
+}
+
+# ---------------------------------------------------------------- finish & report
+$RemovalText = if ($IsInstalledCopy) {
+  "Deletes the program folder and all temporary files and logs. Apps, drivers and settings stay."
+} elseif ($IsRemovable) {
+  'Deletes all temporary files and logs on this PC. The copy on the USB stick stays for the next PC.'
+} else {
+  'Deletes all temporary files and logs on this PC. Apps, drivers and settings stay.'
+}
+$ui.RemovalInfo.Text = $RemovalText
+if (-not $IsInstalledCopy -and -not $IsRemovable) {
+  $ui.ChkDeleteSelf.Visibility = 'Visible'
+  $ui.ChkDeleteSelf.Content = New-Text 'Also delete the Baze folder' 13.5
+  $ui.ChkDeleteSelf.ToolTip = $AppRoot
+}
+
+function New-SummaryRow([string]$State, [string]$Title, [string]$Status, [string]$Detail, [bool]$Last) {
+  $col = switch ($State) { 'ok' { $C_OK } 'warn' { $C_WARN } 'bad' { $C_BAD } default { $C_FAINT } }
+  $g = New-Object Windows.Controls.Grid; $g.Margin = Th 0 12 0 12
+  $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength(170)
+  $c1 = New-Object Windows.Controls.ColumnDefinition
+  $g.ColumnDefinitions.Add($c0); $g.ColumnDefinitions.Add($c1)
+  [void]$g.Children.Add((New-Text $Title 13.5 $C_FAINT))
+  $dp = New-Object Windows.Controls.StackPanel; [Windows.Controls.Grid]::SetColumn($dp, 1)
+  $line = New-Object Windows.Controls.StackPanel; $line.Orientation = 'Horizontal'
+  $dot = New-Object Windows.Shapes.Ellipse; $dot.Width = 7; $dot.Height = 7; $dot.Fill = Br $col; $dot.Margin = Th 0 1 10 0; $dot.VerticalAlignment = 'Center'
+  [void]$line.Children.Add($dot); [void]$line.Children.Add((New-Text $Status 14 '#FFFFFF'))
+  [void]$dp.Children.Add($line)
+  if ($Detail) { $d = New-Text $Detail 12.5 $C_MUTED -Wrap; $d.Margin = Th 17 3 0 0; [void]$dp.Children.Add($d) }
+  [void]$g.Children.Add($dp)
+  [void]$ui.FinishList.Children.Add($g)
+  if (-not $Last) { [void]$ui.FinishList.Children.Add((New-Hair)) }
+}
+
+function Update-FinishSummary {
+  $r = $script:Result
+  $ui.FinishList.Children.Clear()
+  $rows = New-Object System.Collections.ArrayList
+  $add = { param($a, $b, $c, $d) [void]$rows.Add(@($a, $b, $c, $d)) }
+
+
+  if ($script:Plan) {
+    $steps = @($script:Plan.Steps)
+    $open = @($steps | Where-Object { $_.State -ne 'ok' } | ForEach-Object { $_.Title })
+    $det = if ($r.Drivers.Count) { 'Installed: ' + ($r.Drivers -join ', ') } else { '' }
+    if ($open.Count) { & $add 'warn' 'Drivers' "$($steps.Count - $open.Count) of $($steps.Count) done" (('Still open: ' + ($open -join ', ') + '.  ' + $det).Trim()) }
+    else { & $add 'ok' 'Drivers' "All $($steps.Count) done" $det }
+  } else { & $add 'idle' 'Drivers' 'Still checking...' '' }
+  if ($r.WuOk -or $r.WuFail) { & $add $(if ($r.WuFail) { 'warn' } else { 'ok' }) 'Windows Update' "$($r.WuOk) driver(s) installed" $(if ($r.WuFail) { "$($r.WuFail) failed" } else { '' }) }
+
+  if ($r.AppsFail.Count) { & $add 'bad' 'Apps' "$($r.AppsOk.Count) installed, $($r.AppsFail.Count) failed" ('Failed: ' + ($r.AppsFail -join ', ') + $(if ($r.AppsOk.Count) { '.  Installed: ' + ($r.AppsOk -join ', ') } else { '' })) }
+  elseif ($r.AppsOk.Count) { & $add 'ok' 'Apps' "$($r.AppsOk.Count) installed" ($r.AppsOk -join ', ') }
+  else { & $add 'idle' 'Apps' 'None installed' '' }
+
+  $active = @(Get-FsChangedSettings)
+  $sd = @()
+  if ($active.Count) { $sd += ($active -join ', ') }
+  if ($r.Reverted.Count) { $sd += 'Undone: ' + ($r.Reverted -join ', ') }
+  if ($active.Count) { & $add 'ok' 'Settings' "$($active.Count) changed" ($sd -join '.  ') }
+  elseif ($r.Reverted.Count) { & $add 'idle' 'Settings' 'No changes active' ($sd -join '.  ') }
+  else { & $add 'idle' 'Settings' 'Nothing changed' '' }
+
+  if ($script:BiosLatest -and $ui.BtnBiosDownload.Visibility -eq 'Visible') { & $add 'warn' 'BIOS' "Update available ($($script:SysInfo.BiosVersion) to $($script:BiosLatest.Version))" 'Download and steps are on the Overview page.' }
+  elseif ($script:BiosLatest) { & $add 'ok' 'BIOS' 'Up to date' "Version $($script:SysInfo.BiosVersion)" }
+
+  if ($r.Reboot) { & $add 'warn' 'Restart' 'Recommended' 'Some drivers or apps only finish setting up after a restart.'; $ui.ChkReboot.IsChecked = $true }
+
+  $open = @($rows | Where-Object { $_[0] -in 'warn', 'bad' }).Count
+  $ui.FinishHeadline.Text = if ($open -eq 0) { "You're all set." } else { "Almost done." }
+  for ($k = 0; $k -lt $rows.Count; $k++) { $x = $rows[$k]; New-SummaryRow $x[0] $x[1] $x[2] $x[3] ($k -eq $rows.Count - 1) }
+}
+
+function ConvertTo-Html([string]$s) { [System.Net.WebUtility]::HtmlEncode($s) }
+
+function Export-FsReport {
+  $i = $script:SysInfo
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append(@'
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Baze report</title>
+<style>
+body{margin:0;font-family:"Segoe UI",system-ui,sans-serif;background:#f6f5fa;color:#1d1830;padding:40px}
+.wrap{max-width:920px;margin:0 auto}
+h1{font-size:26px;margin:0 0 4px} h2{font-size:16px;margin:0 0 10px}
+.sub{color:#6b6482;margin-bottom:24px}
+.card{background:#fff;border:1px solid #e4e1ee;border-radius:12px;padding:18px 22px;margin-bottom:14px}
+table{width:100%;border-collapse:collapse;font-size:14px} td,th{text-align:left;padding:7px 8px;border-bottom:1px solid #eeecf4;vertical-align:top}
+th{color:#6b6482;font-weight:600;width:28%}
+.ok{color:#1f8a52}.warn{color:#a86b00}.bad{color:#c0304a}
+pre{white-space:pre-wrap;font-family:"Cascadia Mono",Consolas,monospace;font-size:12px;color:#3d3654;margin:0}
+</style></head><body><div class="wrap">
+'@)
+  [void]$sb.Append("<h1>Baze report</h1><div class='sub'>Created $(Get-Date -Format 'yyyy-MM-dd HH:mm') with Baze $Version</div>")
+  if ($i) {
+    [void]$sb.Append("<div class='card'><h2>System</h2><table>")
+    foreach ($row in @(@('Motherboard', $i.Board), @('BIOS', $i.Bios), @('Processor', $i.Cpu), @('Graphics', ($i.Gpu -replace "`n", ', ')), @('Memory', $i.Ram), @('Windows', $i.Os))) {
+      [void]$sb.Append("<tr><th>$(ConvertTo-Html $row[0])</th><td>$(ConvertTo-Html $row[1])</td></tr>")
+    }
+    if ($script:BiosLatest) { [void]$sb.Append("<tr><th>Latest BIOS (ASUS)</th><td>$(ConvertTo-Html $script:BiosLatest.Version), released $(ConvertTo-Html $script:BiosLatest.Date)</td></tr>") }
+    [void]$sb.Append('</table></div>')
+  }
+  if ($script:Plan) {
+    [void]$sb.Append("<div class='card'><h2>Drivers</h2><table>")
+    foreach ($s in $script:Plan.Steps) {
+      $cls = switch ($s.State) { 'ok' { 'ok' } 'generic' { 'warn' } default { 'bad' } }
+      $txt = switch ($s.State) { 'ok' { 'Done' } 'generic' { 'Generic Windows driver' } default { 'Driver missing' } }
+      [void]$sb.Append("<tr><th>$(ConvertTo-Html $s.Title)</th><td><span class='$cls'>$txt</span><br>$(ConvertTo-Html (@($s.Devices) -join ', '))<br>$(ConvertTo-Html $s.Installed)</td></tr>")
+    }
+    [void]$sb.Append('</table></div>')
+  }
+  $r = $script:Result
+  [void]$sb.Append("<div class='card'><h2>What happened</h2><table>")
+  $drvTxt = if ($r.Drivers.Count) { $r.Drivers -join ', ' } else { '-' }
+  $appTxt = if ($r.AppsOk.Count) { $r.AppsOk -join ', ' } else { '-' }
+  $chgSet = @(Get-FsChangedSettings)
+  $setTxt = if ($chgSet.Count) { $chgSet -join ', ' } else { '-' }
+  [void]$sb.Append("<tr><th>Driver packages</th><td>$(ConvertTo-Html $drvTxt)</td></tr>")
+  [void]$sb.Append("<tr><th>Windows Update drivers</th><td>$($r.WuOk) installed, $($r.WuFail) failed</td></tr>")
+  [void]$sb.Append("<tr><th>Apps installed</th><td class='ok'>$(ConvertTo-Html $appTxt)</td></tr>")
+  if ($r.AppsFail.Count) { [void]$sb.Append("<tr><th>Apps failed</th><td class='bad'>$(ConvertTo-Html ($r.AppsFail -join ', '))</td></tr>") }
+  [void]$sb.Append("<tr><th>Settings changed</th><td>$(ConvertTo-Html $setTxt)</td></tr>")
+  [void]$sb.Append('</table></div>')
+  $log = ''
+  try { $log = Get-Content $LogFile -Raw -Encoding UTF8 } catch { }
+  [void]$sb.Append("<div class='card'><h2>Full log</h2><pre>$(ConvertTo-Html $log)</pre></div></div></body></html>")
+  $out = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Baze-Report.html'
+  [IO.File]::WriteAllText($out, $sb.ToString(), (New-Object Text.UTF8Encoding($true)))
+  Write-FsLog "Report saved: $out"
+  $ui.ReportState.Text = 'Saved as Baze-Report.html on your desktop.'
+  $ui.ReportState.Foreground = Br $C_OK
+  Start-Process explorer.exe $out
+}
+
+function Invoke-FsSelfRemoval {
+  Write-FsLog 'Removing Baze'
+  $targets = @($WorkDir)
+  if ($IsInstalledCopy -or $ui.ChkDeleteSelf.IsChecked) { $targets += $AppRoot }
+  $cmdPath = Join-Path $env:TEMP ('Baze_cleanup_{0}.cmd' -f $PID)
+  $lines = @(
+    '@echo off',
+    ':wait',
+    "tasklist /fi `"PID eq $PID`" 2>nul | find `" $PID `" >nul && (timeout /t 1 /nobreak >nul & goto wait)",
+    'timeout /t 1 /nobreak >nul')
+  foreach ($t in $targets) { $lines += "rmdir /s /q `"$t`" 2>nul" }
+  $lines += 'reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce" /v Baze /f >nul 2>&1'
+  $lines += 'reg delete "HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce" /v Baze /f >nul 2>&1'
+  if ($ui.ChkReboot.IsChecked) { $lines += 'shutdown /r /t 10 /c "Baze: restarting after setup"' }
+  $lines += '(goto) 2>nul & del "%~f0"'
+  $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+  [IO.File]::WriteAllLines($cmdPath, $lines, $oem)
+  Start-Process cmd.exe -ArgumentList "/c `"$cmdPath`"" -WindowStyle Hidden
+  $script:ForceClose = $true
+  $window.Close()
+}
+
+# ---------------------------------------------------------------- messages from background jobs
+function Invoke-FsMessage($m) {
+  switch ($m.T) {
+    'log'       { Write-FsLog $m.Text }
+    'sysinfo'   { Show-SysInfo $m.Data }
+    'bios'      { Show-Bios $m }
+    'drivers'   { Show-Drivers $m.Plan }
+    'drv-status' {
+      $u = $script:PkgUi["$($m.Key)|$($m.File)"]
+      if ($u) { $u.Status.Visibility = 'Visible'; $u.Status.Text = $m.Text }
+    }
+    'drv-done'  {
+      $script:DrvRunning = $false
+      if ($m.Ok) { [void]$script:Result.Drivers.Add($m.Title); $script:Result.Reboot = $true }
+      foreach ($u in $script:PkgUi.Values) { $u.Button.IsEnabled = $IsAdmin }
+      Write-FsLog 'Checking driver status again...'
+      Start-FsJob 'drivers' $JobDrivers $script:SysInfo
+    }
+    'bios-dl'   {
+      $ui.BtnBiosDownload.IsEnabled = $true
+      if ($m.Ok) {
+        $ui.BtnBiosDownload.Content = 'Download again'; $ui.BiosHelp.Visibility = 'Visible'
+        $ui.BiosDetail.Text = "Downloaded, verified and unpacked to $($m.Dir)"
+      }
+    }
+    'installed' {
+      $c = $Cards[$m.Id]
+      if ($c -and -not $script:AppsRunning) {
+        $c.Toggle.IsChecked = $false; $c.Toggle.IsEnabled = $false
+        Set-CardStatus $c 'Installed' $C_OK
+        Update-SelCount
+      }
+    }
+    'winget'    {
+      if ($m.Ok) {
+        $script:WingetPath = $m.Path
+        foreach ($id in @($m.Installed)) {
+          if ($Cards.ContainsKey($id)) {
+            $c = $Cards[$id]; $c.Toggle.IsChecked = $false; $c.Toggle.IsEnabled = $false
+            Set-CardStatus $c 'Installed' $C_OK
+          }
+        }
+        Write-FsLog "winget found: $($m.Path)"
+      } else {
+        $ui.AppsSub.Text = "winget (App Installer) isn't ready yet. Windows often sets it up a few minutes after the first sign-in. Open this page again in a moment."
+        $ui.AppsSub.Foreground = Br $C_WARN
+        Write-FsLog "winget not available $($m.Text)"
+      }
+      Update-SelCount
+    }
+    'wu-status' { $ui.WuStatus.Text = $m.Text; $ui.WuStatus.Foreground = Br $C_MUTED; Write-FsLog "Windows Update: $($m.Text)" }
+    'wu-result' { Show-WuResult $m }
+    'wu-item'   {
+      foreach ($cb in $script:WuChecks) {
+        if ($cb.Tag -eq $m.Id) { $cb.IsEnabled = $false; $cb.Content.Text = $(if ($m.Ok) { 'Installed: ' } else { 'Failed: ' }) + $cb.Content.Text }
+      }
+      Write-FsLog "   $(if ($m.Ok) { 'Installed' } else { 'Failed' }): $($m.Title)"
+    }
+    'wu-done'   {
+      $script:Result.WuOk += $m.Ok; $script:Result.WuFail += $m.Fail
+      if ($m.Reboot) { $script:Result.Reboot = $true }
+      $txt = if ($m.Text) { $m.Text } else { "Done: $($m.Ok) installed, $($m.Fail) failed." }
+      if ($m.Reboot) { $txt += ' A restart is needed.' }
+      $ui.WuStatus.Text = $txt
+      $ui.WuStatus.Foreground = Br $(if ($m.Fail) { $C_WARN } else { $C_OK })
+      $ui.BtnWuSearch.IsEnabled = $true
+      Write-FsLog "Windows Update drivers: $txt"
+    }
+    'app'       { Set-AppState $m }
+    'apps-done' {
+      $script:AppsRunning = $false
+      $ui.AppProgress.Visibility = 'Hidden'
+      $ui.SelCount.Text = "Done: $($script:Result.AppsOk.Count) installed, $($script:Result.AppsFail.Count) failed"
+      foreach ($c in $Cards.Values) { if ($c.Status.Foreground.ToString() -ne (Br $C_OK).ToString()) { $c.Toggle.IsEnabled = $true } }
+      $ui.BtnInstall.IsEnabled = $false
+    }
+    'set-done'  {
+      if ($m.Mode -eq 'revert') {
+        if ($m.Ok) { [void]$script:Result.Reverted.Add($m.Title); $script:SetBackup.Remove($m.Key) }
+      } else {
+        if ($m.Ok) { [void]$script:Result.Reverted.Remove($m.Title) }
+        if (-not $script:SetBackup.ContainsKey($m.Key)) { $script:SetBackup[$m.Key] = @($m.Backup) }   # first backup = state before Baze
+      }
+      Save-FsSetBackup
+    }
+    'set-all-done' {
+      Build-Settings
+      $ui.BtnExplorer.Visibility = 'Visible'
+      Write-FsLog 'Settings saved. Some only show up after restarting Explorer or signing in again.'
+    }
+    'error'     { Write-FsLog "Error: $($m.Text)" }
+  }
+}
+
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromMilliseconds(150)
+$pulse = New-Object Windows.Media.Animation.DoubleAnimation(1.0, 0.3, (New-Object Windows.Duration([TimeSpan]::FromMilliseconds(800))))
+$pulse.AutoReverse = $true
+$pulse.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+$script:Pulsing = $false
+$timer.Add_Tick({
+  $m = $null
+  while ($Queue.TryDequeue([ref]$m)) {
+    try { Invoke-FsMessage $m } catch { Write-FsLog "UI error on '$($m.T)': $($_.Exception.Message)" }
+  }
+  for ($i = $Jobs.Count - 1; $i -ge 0; $i--) {
+    $j = $Jobs[$i]
+    if ($j.Handle.IsCompleted) {
+      try { [void]$j.PS.EndInvoke($j.Handle) } catch { Write-FsLog "Job $($j.Name): $($_.Exception.Message)" }
+      foreach ($e in $j.PS.Streams.Error) { Write-FsLog "Job $($j.Name): $e" }
+      $j.PS.Dispose(); $j.RS.Dispose()
+      $Jobs.RemoveAt($i)
+      Write-FsLog "End: $($j.Name)" -FileOnly
+    }
+  }
+  if ($Jobs.Count -gt 0 -and -not $script:Pulsing) {
+    $ui.ActDot.Fill = Br '#B9A6FF'; $ui.ActDot.BeginAnimation([Windows.UIElement]::OpacityProperty, $pulse); $script:Pulsing = $true
+  } elseif ($Jobs.Count -eq 0 -and $script:Pulsing) {
+    $ui.ActDot.BeginAnimation([Windows.UIElement]::OpacityProperty, $null); $ui.ActDot.Opacity = 1
+    $ui.ActDot.Fill = Br $C_OK; $ui.ActNow.Text = 'Ready'; $script:Pulsing = $false
+    Update-SetCount
+  }
+})
+
+# ---------------------------------------------------------------- events
+$Pages = @{ Overview = $ui.PageOverview; Drivers = $ui.PageDrivers; Apps = $ui.PageApps; Settings = $ui.PageSettings; Finish = $ui.PageFinish }
+function Show-Page([string]$Page) { foreach ($k in $Pages.Keys) { $Pages[$k].Visibility = $(if ($k -eq $Page) { 'Visible' } else { 'Collapsed' }) } }
+$ui.NavOverview.Add_Checked({ Show-Page 'Overview' })
+$ui.NavDrivers.Add_Checked({ Show-Page 'Drivers' })
+$ui.NavApps.Add_Checked({
+  Show-Page 'Apps'
+  if (-not $script:WingetPath -and -not (Test-FsJob 'winget')) { Start-FsJob 'winget' $JobWinget @($Cards.Values | ForEach-Object { @{ Id = $_.App.Id; Name = $_.App.Name } }) }
+})
+$ui.NavSettings.Add_Checked({ Show-Page 'Settings' })
+$ui.NavFinish.Add_Checked({ Show-Page 'Finish'; Update-FinishSummary })
+
+$ui.BtnMin.Add_Click({ $window.WindowState = 'Minimized' })
+$ui.BtnMax.Add_Click({ $window.WindowState = $(if ($window.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' }) })
+$ui.BtnX.Add_Click({ $window.Close() })
+
+$ui.BtnBiosHelp.Add_Click({ $ui.BiosHelp.Visibility = $(if ($ui.BiosHelp.Visibility -eq 'Visible') { 'Collapsed' } else { 'Visible' }) })
+$ui.BtnBiosDownload.Add_Click({
+  if (-not $script:BiosLatest) { return }
+  $ui.BtnBiosDownload.IsEnabled = $false
+  Start-FsJob 'bios-dl' $JobBiosDownload $script:BiosLatest
+})
+
+$ui.BtnWuSearch.Add_Click({
+  $ui.BtnWuSearch.IsEnabled = $false
+  $ui.BtnWuInstall.Visibility = 'Collapsed'
+  $ui.WuList.Children.Clear()
+  Start-FsJob 'wu-search' $JobWuSearch $null
+})
+$ui.BtnWuInstall.Add_Click({
+  $ids = @($script:WuChecks | Where-Object { $_.IsChecked -and $_.IsEnabled } | ForEach-Object { [string]$_.Tag })
+  if ($ids.Count -eq 0) { return }
+  $ui.BtnWuInstall.Visibility = 'Collapsed'
+  $ui.BtnWuSearch.IsEnabled = $false
+  foreach ($cb in $script:WuChecks) { $cb.IsEnabled = $false }
+  Start-FsJob 'wu-install' $JobWuInstall @{ Ids = $ids }
+})
+
+$ui.BtnSelectNone.Add_Click({ foreach ($c in $Cards.Values) { if ($c.Toggle.IsEnabled) { $c.Toggle.IsChecked = $false } } })
+$ui.BtnInstall.Add_Click({
+  $sel = @($Cards.Values | Where-Object { $_.Toggle.IsChecked -and $_.Toggle.IsEnabled } |
+    ForEach-Object { @{ Id = $_.App.Id; Source = $_.App.Source; Name = $_.App.Name } })
+  if ($sel.Count -eq 0) { return }
+  $script:AppsRunning = $true
+  foreach ($c in $Cards.Values) { $c.Toggle.IsEnabled = $false }
+  foreach ($s in $sel) { Set-CardStatus $Cards[$s.Id] 'Waiting...' $C_FAINT }
+  $ui.AppProgress.Maximum = $sel.Count
+  $ui.AppProgress.Value = 0
+  $ui.AppProgress.Visibility = 'Visible'
+  $ui.BtnInstall.IsEnabled = $false
+  $ui.BtnSelectNone.IsEnabled = $false
+  $ui.SelCount.Text = "Installing $($sel.Count) app(s)..."
+  Start-FsJob 'apps' $JobApps @{ Winget = $script:WingetPath; Apps = $sel }
+})
+
+$ui.BtnSetApply.Add_Click({
+  $sel = @(foreach ($c in (Get-FsSettingChanges)) {
+    $d = $c.Def
+    if ($c.Done) { @{ Key = $d.Key; Title = $d.Title; Mode = 'revert'; Items = (Get-FsRevertItems $d) } }
+    else { @{ Key = $d.Key; Title = $d.Title; Mode = 'apply'; Items = $d.Items } } })
+  if ($sel.Count -eq 0) { return }
+  $ui.BtnSetApply.IsEnabled = $false
+  Start-FsJob 'settings' $JobSettings @{ Settings = $sel }
+})
+$ui.BtnExplorer.Add_Click({
+  Write-FsLog 'Restarting Windows Explorer (taskbar and Explorer windows)...'
+  Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+  $ui.BtnExplorer.Visibility = 'Collapsed'
+})
+
+$ui.BtnReport.Add_Click({ try { Export-FsReport } catch { Write-FsLog "Report failed: $($_.Exception.Message)" } })
+$ui.BtnRemove.Add_Click({
+  if ($Jobs.Count -gt 0) {
+    [void][Windows.MessageBox]::Show('Baze is still working. Please wait until the status dot turns green.', 'Baze')
+    return
+  }
+  Invoke-FsSelfRemoval
+})
+$ui.BtnClose.Add_Click({ $window.Close() })
+$ui.BtnLogToggle.Add_Click({ Show-Log ($ui.LogDrawer.Visibility -ne 'Visible') })
+
+$script:ForceClose = $false
+$window.Add_Closing({
+  param($s, $e)
+  if (-not $script:ForceClose -and ((Test-FsJob 'apps') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings'))) {
+    $r = [Windows.MessageBox]::Show('Installs are still running. Close anyway?', 'Baze', 'YesNo', 'Warning')
+    if ($r -ne 'Yes') { $e.Cancel = $true }
+  }
+})
+
+# ---------------------------------------------------------------- glass window: blur behind it
+# The rounded shape itself comes from WindowChrome.CornerRadius (kept up to date by WPF on every move/resize).
+Add-Type -Namespace FsNative -Name Win -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct AccentPolicy { public int AccentState; public int AccentFlags; public uint GradientColor; public int AnimationId; }
+[StructLayout(LayoutKind.Sequential)] public struct WinCompAttrData { public int Attribute; public IntPtr Data; public int SizeOfData; }
+[DllImport("user32.dll")] public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WinCompAttrData data);
+[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+[StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+[StructLayout(LayoutKind.Sequential)] public struct MINMAXINFO { public POINT Reserved, MaxSize, MaxPosition, MinTrackSize, MaxTrackSize; }
+[StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int Size; public RECT Monitor, Work; public uint Flags; }
+[DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+[DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr mon, ref MONITORINFO mi);
+// WM_GETMINMAXINFO: a maximised borderless window should fill the work area of its monitor, not cover the taskbar
+public static IntPtr MaxHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {
+  if (msg == 0x0024) {
+    IntPtr mon = MonitorFromWindow(hwnd, 2);
+    if (mon != IntPtr.Zero) {
+      var mi = new MONITORINFO(); mi.Size = Marshal.SizeOf(typeof(MONITORINFO));
+      if (GetMonitorInfo(mon, ref mi)) {
+        var mmi = (MINMAXINFO)Marshal.PtrToStructure(lParam, typeof(MINMAXINFO));
+        mmi.MaxPosition.X = mi.Work.Left - mi.Monitor.Left; mmi.MaxPosition.Y = mi.Work.Top - mi.Monitor.Top;
+        mmi.MaxSize.X = mi.Work.Right - mi.Work.Left;       mmi.MaxSize.Y = mi.Work.Bottom - mi.Work.Top;
+        Marshal.StructureToPtr(mmi, lParam, true);
+      }
+    }
+  }
+  return IntPtr.Zero;
+}
+public static int EnableBlur(IntPtr hwnd) {
+  // ACCENT_ENABLE_BLURBEHIND: plain gaussian blur of whatever is behind the window (no acrylic noise)
+  var p = new AccentPolicy { AccentState = 3, AccentFlags = 0, GradientColor = 0 };
+  int size = Marshal.SizeOf(p); IntPtr ptr = Marshal.AllocHGlobal(size); Marshal.StructureToPtr(p, ptr, false);
+  var d = new WinCompAttrData { Attribute = 19, Data = ptr, SizeOfData = size };
+  int r = SetWindowCompositionAttribute(hwnd, ref d); Marshal.FreeHGlobal(ptr); return r; }
+'@
+$CornerRadius = 8   # matches the Windows 11 window corner
+# strong enough that text stays readable even in front of a white window, still clearly see-through on dark backgrounds
+$GlassTint = New-Object Windows.Media.LinearGradientBrush(
+  [Windows.Media.Color]::FromArgb(0xA8, 0x2A, 0x18, 0x56), [Windows.Media.Color]::FromArgb(0x9E, 0x12, 0x0A, 0x2A), 45)
+$SolidTint = New-Object Windows.Media.LinearGradientBrush(
+  [Windows.Media.Color]::FromRgb(0x33, 0x20, 0x66), [Windows.Media.Color]::FromRgb(0x14, 0x0C, 0x2E), 45)
+$ui.Frame.Background = $SolidTint
+
+$window.Add_SourceInitialized({
+  if ($Snapshot) { return }
+  try {
+    $hwnd = (New-Object Windows.Interop.WindowInteropHelper($window)).Handle
+    [Windows.Interop.HwndSource]::FromHwnd($hwnd).CompositionTarget.BackgroundColor = [Windows.Media.Colors]::Transparent
+    $v = 1; [void][FsNative.Win]::DwmSetWindowAttribute($hwnd, 20, [ref]$v, 4)   # dark window frame
+    $v = 2; [void][FsNative.Win]::DwmSetWindowAttribute($hwnd, 33, [ref]$v, 4)   # Windows 11 rounded corners
+    if ([FsNative.Win]::EnableBlur($hwnd) -ne 0) { $ui.Frame.Background = $GlassTint; Write-FsLog 'Blur behind window enabled.' -FileOnly }
+    # maximise to the monitor's work area so the taskbar stays visible
+    $script:MaxHookDelegate = [Delegate]::CreateDelegate([Windows.Interop.HwndSourceHook], [FsNative.Win].GetMethod('MaxHook'))
+    [Windows.Interop.HwndSource]::FromHwnd($hwnd).AddHook($script:MaxHookDelegate)
+  } catch { Write-FsLog "Blur not available: $($_.Exception.Message)" -FileOnly }
+})
+$window.Add_StateChanged({
+  $max = $window.WindowState -eq 'Maximized'
+  $ui.Frame.CornerRadius = New-Object Windows.CornerRadius($(if ($max) { 0 } else { $CornerRadius }))
+  # the WM_GETMINMAXINFO hook sizes the maximised window to the work area exactly, so no padding is needed
+  $ui.Frame.Margin = Th 0 0 0 0
+  $ui.Frame.BorderThickness = $(if ($max) { Th 0 0 0 0 } else { Th 1 1 1 1 })
+  $ui.BtnMax.Content = $(if ($max) { [string][char]0xE923 } else { [string][char]0xE922 })
+})
+
+# Smooth start: the window opens with its glass first, the content fades in once the first frame is drawn,
+# and the background checks only start after that, so creating their runspaces cannot stall the animation.
+function Start-FsFade($El, [double]$From, [double]$To, [int]$Ms) {
+  $a = New-Object Windows.Media.Animation.DoubleAnimation($From, $To, [Windows.Duration]::new([TimeSpan]::FromMilliseconds($Ms)))
+  $a.EasingFunction = New-Object Windows.Media.Animation.CubicEase -Property @{ EasingMode = 'EaseOut' }
+  $El.BeginAnimation([Windows.UIElement]::OpacityProperty, $a)
+}
+$script:Started = $false
+$window.Add_ContentRendered({
+  if ($script:Started) { return }; $script:Started = $true
+  if (-not $Snapshot) {
+    Start-FsFade $ui.Root 0 1 260
+    $sh = New-Object Windows.Media.Animation.DoubleAnimation(10, 0, [Windows.Duration]::new([TimeSpan]::FromMilliseconds(320)))
+    $sh.EasingFunction = New-Object Windows.Media.Animation.CubicEase -Property @{ EasingMode = 'EaseOut' }
+    $ui.RootShift.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $sh)
+  }
+  $kick = New-Object Windows.Threading.DispatcherTimer
+  $kick.Interval = [TimeSpan]::FromMilliseconds($(if ($Snapshot) { 0 } else { 340 }))
+  $kick.Add_Tick({
+    $this.Stop()
+    Start-FsJob 'scan' $JobScan $null
+    Start-FsJob 'winget' $JobWinget @($Cards.Values | ForEach-Object { @{ Id = $_.App.Id; Name = $_.App.Name } })
+  })
+  $kick.Start()
+})
+
+# ---------------------------------------------------------------- start
+$mode = if ($IsInstalledCopy) { 'copy on this PC' } elseif ($IsRemovable) { 'USB stick' } else { "folder '$(Split-Path $AppRoot -Leaf)'" }
+$ui.ModeText.Text = "v$Version  /  $mode" + $(if ($IsAdmin) { '' } else { '  /  read-only (no admin)' })
+$ui.ModeText.ToolTip = $AppRoot
+
+$script:LogBox = $ui.LogBox
+$script:ActNow = $ui.ActNow
+# step rail numbers as centred shapes, coloured like the step label (white when active, muted otherwise)
+foreach ($nav in 'NavOverview', 'NavDrivers', 'NavApps', 'NavSettings', 'NavFinish') {
+  $rb = $ui[$nav]
+  $g = New-Glyph ([string]$rb.Tag) 9
+  $bind = New-Object Windows.Data.Binding('Foreground')
+  $bind.RelativeSource = New-Object Windows.Data.RelativeSource([Windows.Data.RelativeSourceMode]::FindAncestor, [Windows.Controls.RadioButton], 1)
+  [void]$g.SetBinding([Windows.Shapes.Shape]::FillProperty, $bind)
+  $rb.Tag = $g
+}
+# logo in the title bar and as taskbar icon
+foreach ($pair in @(@('logo.png', 'img'), @('Baze.ico', 'icon'))) {
+  $lf = Join-Path $AppRoot "assets\$($pair[0])"
+  if (Test-Path $lf) {
+    try {
+      $bi = New-Object Windows.Media.Imaging.BitmapImage
+      $bi.BeginInit(); $bi.UriSource = New-Object Uri($lf); $bi.CacheOption = 'OnLoad'; $bi.EndInit(); $bi.Freeze()
+      if ($pair[1] -eq 'img') { $ui.LogoImg.Source = $bi; [Windows.Media.RenderOptions]::SetBitmapScalingMode($ui.LogoImg, 'HighQuality') }
+      else { $window.Icon = $bi }
+    } catch { }
+  }
+}
+Write-FsLog "Baze $Version started, admin rights: $(if ($IsAdmin) { 'yes' } else { 'no' }), folder: $AppRoot"
+Write-FsLog "Log file: $LogFile"
+Build-AppCards
+Build-Settings
+Update-SelCount
+# placeholder rows with the final labels, so the overview keeps its height while the hardware is read
+$ix = 0; $labels = 'Motherboard', 'BIOS', 'Processor', 'Graphics', 'Memory', 'Windows'
+foreach ($l in $labels) { $ix++; Add-SpecRow $l ([string][char]0x2014) $null ($ix -eq $labels.Count) }
+if ($Snapshot) { $ui.Root.Opacity = 1; $ui.RootShift.Y = 0 }
+$timer.Start()
+
+if ($Snapshot) {
+  New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
+  $window.WindowStartupLocation = 'Manual'; $window.Left = -32000; $window.Top = -32000
+  $window.ShowActivated = $false; $window.ShowInTaskbar = $false
+  $snap = New-Object Windows.Threading.DispatcherTimer
+  $snap.Interval = [TimeSpan]::FromSeconds(50)
+  $snap.Add_Tick({
+    $snap.Stop()
+    foreach ($pg in @(@('NavOverview', 'page1'), @('NavDrivers', 'page2'), @('NavApps', 'page3'), @('NavSettings', 'page4'), @('NavFinish', 'page5'))) {
+      $ui[$pg[0]].IsChecked = $true
+      $window.Dispatcher.Invoke([action] {}, [Windows.Threading.DispatcherPriority]::Background)
+      $window.UpdateLayout()
+      $root = $ui.Frame
+      $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap([int]$root.ActualWidth, [int]$root.ActualHeight, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
+      $bmp.Render($root)
+      $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+      $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+      $fs = [IO.File]::Create((Join-Path $Snapshot "fs_$($pg[1]).png")); $enc.Save($fs); $fs.Close()
+    }
+    $script:ForceClose = $true
+    $window.Close()
+  })
+  $snap.Start()
+}
+
+try {
+  [void]$window.ShowDialog()
+} catch {
+  Write-FsLog "Crash: $($_.Exception.Message)"
+  [void][Windows.MessageBox]::Show("Baze stopped unexpectedly:`n$($_.Exception.Message)", 'Baze')
+}
+$timer.Stop()

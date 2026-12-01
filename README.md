@@ -1,0 +1,68 @@
+# Baze 0.5
+
+Sets up a freshly installed Windows PC: reads the hardware, walks you through the drivers,
+installs apps with one click, applies a few sensible Windows settings and removes itself when
+you're done. Every step is shown in the activity bar and written to a log.
+
+## Files
+
+| File / folder | What it is |
+|---|---|
+| `Start.cmd` | Starts Baze (asks for administrator rights) |
+| `Baze.ps1` | The app itself (PowerShell + WPF, nothing else to install) |
+| `apps.json` | App list: winget ID, category, logo source, optional logo adjustment |
+| `icons\` | App logos (transparent 128 px PNGs) and `SOURCES.txt` with where each came from |
+| `tools\Update-Icons.ps1` | Downloads the logos again from the sources in `apps.json` |
+| `assets\` | Baze logo (`logo.png`, `logo-mark.png`) and app icon (`Baze.ico`) |
+| `tools\Build-Logo.ps1` | Redraws the Baze logo and icon from code |
+| `autounattend.xml` | Optional: starts Baze automatically after Windows setup |
+
+## Pages
+
+1. **Overview** - motherboard, BIOS, CPU, graphics, memory, Windows. BIOS check for ASUS boards
+   (compares with the latest version, downloads it on request and verifies the SHA-256 hash).
+2. **Drivers** - a checklist in a sensible order (chipset, Wi-Fi, Bluetooth, Ethernet, audio,
+   USB-C, graphics). On ASUS boards the right package is downloaded from ASUS, checked against its
+   SHA-256 hash, unpacked and the ASUS installer is started. Other brands get a link to the driver page.
+   Extra drivers can be searched for via Windows Update.
+3. **Apps** - pick apps by logo; apps that are already installed are detected.
+4. **Windows settings** - each one optional, showing the exact registry value it changes.
+   Each switch shows the current state; switching one off restores the Windows default.
+5. **Finish** - summary, HTML report on the desktop, self-removal and an optional restart.
+
+## Usage
+
+**By hand:** copy the `Baze` folder to a USB stick and run `Start.cmd` on the new PC.
+
+**Automatically after setup:** put the `Baze` folder and `autounattend.xml` in the root of the
+Windows install stick (see the notes inside the XML file if Rufus already created one).
+
+## Development
+
+```powershell
+powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -SelfTest            # detection + driver plan, no window
+powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -NoElevate           # window without admin rights
+powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -Snapshot .\shots    # render every page off-screen as PNG
+```
+
+Logs are kept in `%TEMP%\Baze` while Baze is in use.
+
+## Limits
+
+- Direct driver and BIOS downloads only work for ASUS boards so far. They use the web API behind
+  the ASUS support pages, which is not officially documented and may change. Every download is
+  checked against the SHA-256 hash ASUS publishes, and the ASUS installers run visibly so you can
+  confirm each step.
+- The glass effect needs Windows 10 or 11; otherwise a solid background is used.
+- Without a code signature Windows may show a SmartScreen warning.
+- The Riot Client is installed through the official VALORANT package (there is no standalone one in winget).
+
+## Trademarks
+
+App names and logos are trademarks of their respective owners. Baze shows them only so you can
+recognise the apps, and is not affiliated with or endorsed by any of them. Where each logo came from
+is listed in `icons\SOURCES.txt`.
+
+## License
+
+MIT, see `LICENSE`.

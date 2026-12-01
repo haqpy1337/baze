@@ -1,0 +1,5 @@
+# local test output and old versions
+shots/
+*.backup*.ps1
+logo-proposals.png
+*.log

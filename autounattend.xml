@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Starts Baze automatically after Windows setup.
+
+  Put this file in the root of the Windows install stick (next to setup.exe) and copy the
+  "Baze" folder to the root of the stick as well.
+
+  It ONLY adds the auto-start. Windows setup still asks all its usual questions. After the first
+  sign-in, Baze is copied to C:\ProgramData\Baze and started; "Remove Baze"
+  on the Finish page deletes it from there again.
+
+  If Rufus already created an autounattend.xml: copy only the <SynchronousCommand> ... </SynchronousCommand>
+  block into its <FirstLogonCommands> section (adjust the Order number if needed).
+-->
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Description>Copy Baze from the install stick and start it</Description>
+          <CommandLine>cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\Baze\Start.cmd (xcopy /e /i /q /y %d:\Baze C:\ProgramData\Baze\ &amp; start "" C:\ProgramData\Baze\Start.cmd &amp; exit)</CommandLine>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+  </settings>
+</unattend>
