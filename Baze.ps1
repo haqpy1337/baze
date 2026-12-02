@@ -15,9 +15,15 @@ param(
 if ($Snapshot) { $NoElevate = $true }
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.2'
+$Version = '1.3'
 $AppRoot = $PSScriptRoot
 $UpdateRepo = 'haqpy1337/baze'   # releases are taken from here (GitHub)
+# shown in the "Updated" notice after a self-update - keep it short and for users
+$WhatsNew = @(
+  'You now clearly see when Baze updates itself, and what changed'
+  'Battle.net installs again'
+  'The log no longer covers the page'
+)
 
 # ---------------------------------------------------------------- admin rights
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -569,6 +575,7 @@ $JobUpdate = {
       $Q.Enqueue(@{ T = 'update'; State = 'current'; Latest = $latest }); return
     }
     Send-Log "Baze $latest is available (this is $($Arg.Current)). Downloading the update from GitHub..."
+    $Q.Enqueue(@{ T = 'update'; State = 'downloading'; Latest = $latest })
     $zipAsset  = $rel.assets | Where-Object { $_.name -eq "Baze-$latest.zip" } | Select-Object -First 1
     $hashAsset = $rel.assets | Where-Object { $_.name -eq "Baze-$latest.zip.sha256" } | Select-Object -First 1
     if (-not $zipAsset -or -not $hashAsset) { throw "release $latest has no Baze-$latest.zip with .sha256" }
@@ -920,8 +927,21 @@ $Xaml = @'
 
       <!-- pages -->
       <Grid Grid.Row="1">
-        <!-- row 0: the pages; row 1: the log drawer, which pushes the page up instead of covering it -->
-        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <!-- row 0: update notice; row 1: the pages (set in code); row 2: the log drawer, which pushes the page up instead of covering it -->
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Border x:Name="UpdateBanner" Grid.Row="0" Visibility="Collapsed" Margin="56,14,56,2" Padding="18,13" CornerRadius="8"
+                BorderThickness="1" BorderBrush="#73B59CFF" Background="#407B5CFF">
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock x:Name="UpdateGlyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="20" Foreground="#E2D8FF"
+                       VerticalAlignment="Center" Margin="0,0,16,0"/>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+              <TextBlock x:Name="UpdateTitle" FontSize="14.5" FontWeight="SemiBold"/>
+              <TextBlock x:Name="UpdateText" FontSize="12.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+            </StackPanel>
+            <Button x:Name="BtnUpdateClose" Grid.Column="2" Style="{StaticResource Link}" Content="Got it" VerticalAlignment="Center" Margin="16,0,0,0" Visibility="Collapsed"/>
+          </Grid>
+        </Border>
         <!-- 1 overview -->
         <ScrollViewer x:Name="PageOverview" VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="56,34,56,24" MaxWidth="980">
@@ -1066,7 +1086,7 @@ $Xaml = @'
         </ScrollViewer>
 
         <!-- log drawer, opens above the status line -->
-        <Border x:Name="LogDrawer" Grid.Row="1" Style="{StaticResource Sheet}" Margin="26,4,26,8" Padding="18,12" Height="170" Visibility="Collapsed">
+        <Border x:Name="LogDrawer" Grid.Row="2" Style="{StaticResource Sheet}" Margin="26,4,26,8" Padding="18,12" Height="170" Visibility="Collapsed">
           <TextBox x:Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
                    Foreground="#DCD6F2" FontFamily="Cascadia Mono, Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto"
                    HorizontalScrollBarVisibility="Disabled" TextWrapping="Wrap"/>
@@ -1801,28 +1821,47 @@ function Invoke-FsSelfRemoval {
 }
 
 # ---------------------------------------------------------------- self-update
+# notice at the top of the window: what the updater is doing, and afterwards what changed
+function Show-UpdateBanner([string]$Title, [string]$Text, [int]$Glyph, [bool]$Closable) {
+  $ui.UpdateGlyph.Text = [string][char]$Glyph
+  $ui.UpdateTitle.Text = $Title
+  $ui.UpdateText.Text = $Text
+  $ui.BtnUpdateClose.Visibility = $(if ($Closable) { 'Visible' } else { 'Collapsed' })
+  if ($ui.UpdateBanner.Visibility -ne 'Visible') { $ui.UpdateBanner.Visibility = 'Visible'; Start-FsFade $ui.UpdateBanner 0 1 260 }
+}
+
 function Install-FsUpdate($m) {
   # never swap files while something is changing the PC
   if ((Test-FsJob 'apps') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings') -or (Test-FsJob 'bios-dl')) {
     Write-FsLog "Update to $($m.Latest) is downloaded but not applied, because an install is running. It is used the next time Baze starts."
+    Show-UpdateBanner "B$([char]0x039B)ZE $($m.Latest) is ready" 'It is installed the next time you start Baze, because an install is running right now.' 0xE896 $true
     return
   }
   Write-FsLog "Updating Baze $Version to $($m.Latest)..."
+  Show-UpdateBanner "Installing B$([char]0x039B)ZE $($m.Latest)" 'Downloaded from GitHub and verified (SHA-256). Baze restarts in a moment.' 0xE895 $false
   try {
     # robocopy copies the new files over the old ones (also on a USB stick); /XX keeps extra files
     $null = & robocopy.exe $m.Dir $AppRoot /E /XX /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
     if ($LASTEXITCODE -ge 8) { throw "copying the new files failed (robocopy $LASTEXITCODE)" }
   } catch {
     Write-FsLog "Update failed, staying on $($Version): $($_.Exception.Message)"
+    Show-UpdateBanner 'Update failed' "Baze keeps running as $Version. Details are in the log." 0xE7BA $true
     return
   }
   Write-FsLog "Update installed. Restarting Baze $($m.Latest)..."
-  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden',
-            '-File', "`"$(Join-Path $AppRoot 'Baze.ps1')`"", '-UpdatedFrom', $Version)
-  if ($NoElevate) { $argList += '-NoElevate' }
-  Start-Process powershell.exe -ArgumentList $argList -WindowStyle Hidden   # inherits admin rights
-  $script:ForceClose = $true
-  $window.Close()
+  # a short pause so the notice can actually be read before the window restarts
+  $script:RestartTimer = New-Object Windows.Threading.DispatcherTimer
+  $script:RestartTimer.Interval = [TimeSpan]::FromMilliseconds(1800)
+  $script:RestartTimer.Add_Tick({
+    $script:RestartTimer.Stop()
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden',
+              '-File', "`"$(Join-Path $AppRoot 'Baze.ps1')`"", '-UpdatedFrom', $Version)
+    if ($NoElevate) { $argList += '-NoElevate' }
+    Start-Process powershell.exe -ArgumentList $argList -WindowStyle Hidden   # inherits admin rights
+    $script:ForceClose = $true
+    $window.Close()
+  })
+  $script:RestartTimer.Start()
 }
 
 # ---------------------------------------------------------------- messages from background jobs
@@ -1830,9 +1869,17 @@ function Invoke-FsMessage($m) {
   switch ($m.T) {
     'update'    {
       switch ($m.State) {
-        'current' { Write-FsLog "Baze $Version is up to date." -FileOnly }
-        'ready'   { Install-FsUpdate $m }
-        'failed'  { Write-FsLog "Update check skipped: $($m.Text)" -FileOnly }
+        'current'     { Write-FsLog "Baze $Version is up to date." -FileOnly }
+        'downloading' { Show-UpdateBanner "Update found: B$([char]0x039B)ZE $($m.Latest)" "You have $Version. Downloading it from GitHub and checking it - Baze restarts on its own when it's ready." 0xE896 $false }
+        'ready'       { Install-FsUpdate $m }
+        'failed'      {
+          Write-FsLog "Update check skipped: $($m.Text)" -FileOnly
+          # only worth a notice if a download had started; no internet on a fresh PC is normal
+          if ($ui.UpdateBanner.Visibility -eq 'Visible') {
+            Write-FsLog "Update failed: $($m.Text)"
+            Show-UpdateBanner 'Update failed' "Baze keeps running as $Version. Details are in the log." 0xE7BA $true
+          }
+        }
       }
     }
     'log'       { Write-FsLog $m.Text }
@@ -1958,6 +2005,8 @@ $timer.Add_Tick({
 
 # ---------------------------------------------------------------- events
 $Pages = @{ Overview = $ui.PageOverview; Drivers = $ui.PageDrivers; Apps = $ui.PageApps; Settings = $ui.PageSettings; Finish = $ui.PageFinish }
+foreach ($pg in $Pages.Values) { [Windows.Controls.Grid]::SetRow($pg, 1) }   # row 0 is the update notice
+$ui.BtnUpdateClose.Add_Click({ $ui.UpdateBanner.Visibility = 'Collapsed' })
 function Show-Page([string]$Page) { foreach ($k in $Pages.Keys) { $Pages[$k].Visibility = $(if ($k -eq $Page) { 'Visible' } else { 'Collapsed' }) } }
 $ui.NavOverview.Add_Checked({ Show-Page 'Overview' })
 $ui.NavDrivers.Add_Checked({ Show-Page 'Drivers' })
@@ -2177,7 +2226,10 @@ foreach ($pair in @(@('logo-mark.png', 'img'), @('Baze.ico', 'icon'))) {
     } catch { }
   }
 }
-if ($UpdatedFrom) { Write-FsLog "Updated from $UpdatedFrom to $Version." }
+if ($UpdatedFrom) {
+  Write-FsLog "Updated from $UpdatedFrom to $Version."
+  Show-UpdateBanner "Updated to B$([char]0x039B)ZE $Version" ("From $UpdatedFrom. What's new: " + ($WhatsNew -join '  /  ')) 0xE73E $true
+}
 Write-FsLog "Baze $Version started, admin rights: $(if ($IsAdmin) { 'yes' } else { 'no' }), folder: $AppRoot"
 Write-FsLog "Log file: $LogFile"
 Build-AppCards
