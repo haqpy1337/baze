@@ -8,13 +8,16 @@
 param(
   [switch]$NoElevate,   # run without admin rights (installing is disabled)
   [switch]$SelfTest,    # check detection without showing a window
-  [string]$Snapshot     # development: render every page off-screen as PNG into this folder
+  [string]$Snapshot,    # development: render every page off-screen as PNG into this folder
+  [switch]$NoUpdate,    # don't look for a newer version on start
+  [string]$UpdatedFrom  # set by the updater when it restarts Baze after an update
 )
 if ($Snapshot) { $NoElevate = $true }
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.0'
+$Version = '1.1'
 $AppRoot = $PSScriptRoot
+$UpdateRepo = 'haqpy1337/baze'   # releases are taken from here (GitHub)
 
 # ---------------------------------------------------------------- admin rights
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -549,6 +552,54 @@ $JobSettings = {
     $Q.Enqueue(@{ T = 'set-done'; Key = $s.Key; Ok = $ok; Title = $s.Title; Mode = $s.Mode; Backup = $backup })
   }
   $Q.Enqueue(@{ T = 'set-all-done' })
+}
+
+# Update check: asks GitHub for the latest release of Baze. If it is newer, the ZIP is downloaded,
+# checked against the SHA-256 hash published with the release and unpacked to a staging folder.
+# Nothing is replaced here; the window applies it (only while nothing else is running) and restarts.
+$JobUpdate = {
+  try {
+    $hdr = @{ 'User-Agent' = "Baze/$($Arg.Current)"; 'Accept' = 'application/vnd.github+json' }
+    $rel = Invoke-RestMethod "https://api.github.com/repos/$($Arg.Repo)/releases/latest" -Headers $hdr -TimeoutSec 8
+    $latest = ($rel.tag_name -replace '^v', '')
+    if (-not ($latest -match '^\d+(\.\d+)+$') -or [version]$latest -le [version]$Arg.Current) {
+      $Q.Enqueue(@{ T = 'update'; State = 'current'; Latest = $latest }); return
+    }
+    Send-Log "Baze $latest is available (this is $($Arg.Current)). Downloading the update from GitHub..."
+    $zipAsset  = $rel.assets | Where-Object { $_.name -eq "Baze-$latest.zip" } | Select-Object -First 1
+    $hashAsset = $rel.assets | Where-Object { $_.name -eq "Baze-$latest.zip.sha256" } | Select-Object -First 1
+    if (-not $zipAsset -or -not $hashAsset) { throw "release $latest has no Baze-$latest.zip with .sha256" }
+
+    $dir = Join-Path $WorkDir 'update'
+    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $zip = Join-Path $dir $zipAsset.name
+    Invoke-WebRequest $zipAsset.browser_download_url -OutFile $zip -UseBasicParsing -Headers $hdr -TimeoutSec 60
+    $hashText = (Invoke-WebRequest $hashAsset.browser_download_url -UseBasicParsing -Headers $hdr -TimeoutSec 20).Content
+    if ($hashText -is [byte[]]) { $hashText = [Text.Encoding]::ASCII.GetString($hashText) }   # served as binary
+    $expected = ([string]$hashText).Trim().Split(' ')[0]
+    $actual = (Get-FileHash $zip -Algorithm SHA256).Hash
+    if ($actual -ne $expected) { throw "SHA-256 mismatch (expected $expected, got $actual)" }
+    Send-Log "   SHA-256 verified: $actual"
+
+    Expand-Archive $zip -DestinationPath (Join-Path $dir 'x') -Force
+    $new = Join-Path $dir 'x\Baze'
+    $newScript = Join-Path $new 'Baze.ps1'
+    if (-not (Test-Path $newScript)) { throw 'the update does not contain Baze.ps1' }
+    if (-not (Select-String -Path $newScript -Pattern "^\`$Version = '$([regex]::Escape($latest))'" -Quiet)) { throw "the update's Baze.ps1 is not version $latest" }
+    # once releases are code-signed: a signed Baze only accepts updates signed by the same publisher
+    $old = Get-AuthenticodeSignature $Arg.Script
+    if ($old.Status -eq 'Valid') {
+      $sig = Get-AuthenticodeSignature $newScript
+      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -ne $old.SignerCertificate.Subject) {
+        throw "the update is not signed by $($old.SignerCertificate.Subject)"
+      }
+      Send-Log "   Signature verified: $($sig.SignerCertificate.Subject)"
+    }
+    $Q.Enqueue(@{ T = 'update'; State = 'ready'; Latest = $latest; Dir = $new })
+  } catch {
+    $Q.Enqueue(@{ T = 'update'; State = 'failed'; Text = $_.Exception.Message })
+  }
 }
 
 # ================================================================= user interface
@@ -1744,9 +1795,41 @@ function Invoke-FsSelfRemoval {
   $window.Close()
 }
 
+# ---------------------------------------------------------------- self-update
+function Install-FsUpdate($m) {
+  # never swap files while something is changing the PC
+  if ((Test-FsJob 'apps') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings') -or (Test-FsJob 'bios-dl')) {
+    Write-FsLog "Update to $($m.Latest) is downloaded but not applied, because an install is running. It is used the next time Baze starts."
+    return
+  }
+  Write-FsLog "Updating Baze $Version to $($m.Latest)..."
+  try {
+    # robocopy copies the new files over the old ones (also on a USB stick); /XX keeps extra files
+    $null = & robocopy.exe $m.Dir $AppRoot /E /XX /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+    if ($LASTEXITCODE -ge 8) { throw "copying the new files failed (robocopy $LASTEXITCODE)" }
+  } catch {
+    Write-FsLog "Update failed, staying on $($Version): $($_.Exception.Message)"
+    return
+  }
+  Write-FsLog "Update installed. Restarting Baze $($m.Latest)..."
+  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden',
+            '-File', "`"$(Join-Path $AppRoot 'Baze.ps1')`"", '-UpdatedFrom', $Version)
+  if ($NoElevate) { $argList += '-NoElevate' }
+  Start-Process powershell.exe -ArgumentList $argList -WindowStyle Hidden   # inherits admin rights
+  $script:ForceClose = $true
+  $window.Close()
+}
+
 # ---------------------------------------------------------------- messages from background jobs
 function Invoke-FsMessage($m) {
   switch ($m.T) {
+    'update'    {
+      switch ($m.State) {
+        'current' { Write-FsLog "Baze $Version is up to date." -FileOnly }
+        'ready'   { Install-FsUpdate $m }
+        'failed'  { Write-FsLog "Update check skipped: $($m.Text)" -FileOnly }
+      }
+    }
     'log'       { Write-FsLog $m.Text }
     'sysinfo'   { Show-SysInfo $m.Data }
     'bios'      { Show-Bios $m }
@@ -2044,6 +2127,13 @@ $window.Add_ContentRendered({
   $kick.Interval = [TimeSpan]::FromMilliseconds($(if ($Snapshot) { 0 } else { 340 }))
   $kick.Add_Tick({
     $this.Stop()
+    # look for a newer release, except in a git checkout (development), right after an update,
+    # when switched off, or without write access to the Baze folder
+    $canWrite = $false
+    try { $probe = Join-Path $AppRoot '.write-test'; [IO.File]::WriteAllText($probe, ''); Remove-Item $probe -Force; $canWrite = $true } catch { }
+    if (-not ($NoUpdate -or $Snapshot -or $UpdatedFrom -or (Test-Path (Join-Path $AppRoot '.git'))) -and $canWrite) {
+      Start-FsJob 'update' $JobUpdate @{ Current = $Version; Repo = $UpdateRepo; Script = (Join-Path $AppRoot 'Baze.ps1') }
+    }
     Start-FsJob 'scan' $JobScan $null
     Start-FsJob 'winget' $JobWinget @($Cards.Values | ForEach-Object { @{ Id = $_.App.Id; Name = $_.App.Name } })
   })
@@ -2082,6 +2172,7 @@ foreach ($pair in @(@('logo-mark.png', 'img'), @('Baze.ico', 'icon'))) {
     } catch { }
   }
 }
+if ($UpdatedFrom) { Write-FsLog "Updated from $UpdatedFrom to $Version." }
 Write-FsLog "Baze $Version started, admin rights: $(if ($IsAdmin) { 'yes' } else { 'no' }), folder: $AppRoot"
 Write-FsLog "Log file: $LogFile"
 Build-AppCards

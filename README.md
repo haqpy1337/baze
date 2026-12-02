@@ -2,7 +2,7 @@
 
 <h1 align="center">BΛZE</h1>
 
-<p align="center">Base setup for a fresh Windows PC &middot; version 1.0</p>
+<p align="center">Base setup for a fresh Windows PC &middot; version 1.1</p>
 
 *Written BΛZE, said and typed "Baze": file names, folders and the repository use the plain spelling.*
 
@@ -12,11 +12,12 @@ you're done. Every step is shown in the activity bar and written to a log.
 
 ## Download
 
-Get `Baze-1.0.zip` from [Releases](https://github.com/haqpy1337/baze/releases), unpack it and run `Baze.exe`.
+Get the latest `Baze-<version>.zip` from [Releases](https://github.com/haqpy1337/baze/releases), unpack it and run `Baze.exe`.
+From version 1.1 on, Baze updates itself on start: you only download it once.
 The `.sha256` file next to it lets you check the download:
 
 ```powershell
-Get-FileHash .\Baze-1.0.zip -Algorithm SHA256
+Get-FileHash .\Baze-1.1.zip -Algorithm SHA256
 ```
 
 ## Files
@@ -59,6 +60,7 @@ Windows install stick (see the notes inside the XML file if Rufus already create
 ```powershell
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -SelfTest            # detection + driver plan, no window
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -NoElevate           # window without admin rights
+powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -NoUpdate            # don't look for a newer release
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -Snapshot .\shots    # render every page off-screen as PNG
 ```
 
@@ -84,8 +86,8 @@ has been applied for; details, team roles and the privacy policy are in
 
 ## Privacy
 
-Baze has no telemetry and uploads nothing. It only contacts ASUS (driver and BIOS lookup on ASUS
-boards), winget / the Microsoft Store and Windows Update. See the
+Baze has no telemetry and uploads nothing. It only contacts GitHub (update check), ASUS (driver and
+BIOS lookup on ASUS boards), winget / the Microsoft Store and Windows Update. See the
 [privacy policy](CODE_SIGNING_POLICY.md#privacy-policy) for exactly what is sent.
 
 ## Trademarks

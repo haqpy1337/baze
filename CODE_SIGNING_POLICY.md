@@ -36,6 +36,7 @@ services, all of which are needed for what it does:
 
 | When | Service | What is sent |
 |---|---|---|
+| On start | GitHub (`api.github.com`, `github.com`) | A request for the latest Baze release; if there is a newer one, its ZIP and `.sha256` file are downloaded |
 | On start, ASUS boards only | ASUS support website (`rog.asus.com`) | The motherboard model, to look up the matching drivers and the latest BIOS |
 | When you download a driver or BIOS | ASUS download server (`dlcdnets.asus.com`) | A normal file download |
 | On start, and when you install apps | winget / Microsoft Store (Microsoft) | The IDs of the apps to check or install, as winget always does |
@@ -47,6 +48,15 @@ publishers and have their own privacy policies.
 
 Baze writes a log and a list of what it did to `%TEMP%\Baze` on your PC, and optionally an HTML
 report to your desktop. Nothing is uploaded. "Remove Baze" on the Finish page deletes its files.
+
+## Updates
+
+On start, Baze asks GitHub for the latest release of this repository. If it is newer, Baze downloads
+`Baze-<version>.zip`, checks it against the SHA-256 hash published with the release, checks that it
+really is that version and, once releases are signed, that it is signed by the same publisher. Only
+then are the new files copied over the old ones and Baze restarts. Updates are never applied while
+drivers, apps or settings are being installed, and are skipped when Baze runs from a git checkout,
+from a read-only folder, or with `-NoUpdate`. Every step is written to the log.
 
 ## System changes
 
