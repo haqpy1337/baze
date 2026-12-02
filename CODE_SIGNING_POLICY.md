@@ -39,6 +39,8 @@ services, all of which are needed for what it does:
 | On start | GitHub (`api.github.com`, `github.com`) | A request for the latest Baze release; if there is a newer one, its ZIP and `.sha256` file are downloaded |
 | On start, ASUS boards only | ASUS support website (`rog.asus.com`) | The motherboard model, to look up the matching drivers and the latest BIOS |
 | When you download a driver or BIOS | ASUS download server (`dlcdnets.asus.com`) | A normal file download |
+| On start, MSI boards only | MSI support website (`www.msi.com`) | The motherboard model, to look up the matching drivers and the latest BIOS |
+| When you download a driver or BIOS | MSI download server (`download.msi.com`) | A normal file download |
 | On start, and when you install apps | winget / Microsoft Store (Microsoft) | The IDs of the apps to check or install, as winget always does |
 | When you search for drivers via Windows Update | Windows Update (Microsoft) | The standard Windows Update request |
 | When you click a link | The manufacturer's website in your browser | A normal page visit |
