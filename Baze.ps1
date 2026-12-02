@@ -80,6 +80,8 @@ $FsLib = {
     43='Device reported a problem (code 43), usually a wrong or missing driver'; 48='Driver is blocked';
     52='Driver signature is invalid' }
   $AsusApi = 'https://rog.asus.com/support/webapi/ProductV2'
+  $MsiApi  = 'https://www.msi.com/api/v1/product/support/panel'
+  $BoardSources = @('ASUS', 'MSI')   # vendors with direct driver and BIOS downloads
 
   function Send-Log([string]$Text) { $Q.Enqueue(@{ T = 'log'; Text = $Text }) }
 
@@ -106,6 +108,9 @@ $FsLib = {
     $vendor = "$($bb.Manufacturer)".Trim()
     $short = switch -Regex ($vendor) { 'ASUS' { 'ASUS' } 'Micro-Star|MSI' { 'MSI' } 'Gigabyte' { 'Gigabyte' } 'ASRock' { 'ASRock' } default { $vendor } }
     $model = "$($bb.Product)".Trim()
+    $msiId = $null
+    if ($short -eq 'MSI' -and $model -match '\s*\(MS-([0-9A-Z]{4})\)\s*$') {   # "MAG B650 TOMAHAWK WIFI (MS-7D75)"
+      $msiId = $Matches[1]; $model = $model.Substring(0, $model.Length - $Matches[0].Length).Trim() }
     $q = [uri]::EscapeDataString($model)
     $boardUrl = switch ($short) {
       'ASUS'     { "https://www.asus.com/support/search-results/?keyword=$q" }
@@ -140,7 +145,8 @@ $FsLib = {
       Board       = "$short $model"
       BoardVendor = $short
       BoardModel  = $model
-      AsusSlug    = $slug
+      BoardSlug   = $slug
+      MsiBoardId  = $msiId
       BoardUrl    = $boardUrl
       BiosVersion = "$($bios.SMBIOSBIOSVersion)".Trim()
       Bios        = "$($bios.SMBIOSBIOSVersion), $($bios.ReleaseDate.ToString('yyyy-MM-dd'))"
@@ -163,6 +169,7 @@ $FsLib = {
     if (-not $f) { return $null }
     $path = "$($f.DownloadUrl.Global)"
     [pscustomobject]@{
+      Source   = 'ASUS'
       Title    = "$($f.Title)".Trim()
       Version  = "$($f.Version)"
       Size     = "$($f.FileSize)"
@@ -176,7 +183,7 @@ $FsLib = {
     $r = Invoke-RestMethod "$AsusApi/GetPDDrivers?website=global&model=$Slug&osid=52" -TimeoutSec 30
     if ($r.Status -ne 'SUCCESS') { throw "ASUS doesn't know the model '$Slug'." }
     $map = @{}
-    foreach ($o in @($r.Result.Obj)) { $map["$($o.Name)"] = @($o.Files) }
+    foreach ($o in @($r.Result.Obj)) { $map["$($o.Name)"] = @(@($o.Files) | ForEach-Object { Convert-FsAsusFile $_ }) }   # ASUS lists the newest version first
     $map
   }
   function Get-FsAsusBios([string]$Slug) {
@@ -184,6 +191,109 @@ $FsLib = {
     if ($r.Status -ne 'SUCCESS') { throw "No BIOS data for '$Slug'." }
     foreach ($o in @($r.Result.Obj)) { foreach ($f in @($o.Files)) { return (Convert-FsAsusFile $f) } }
     $null
+  }
+
+  # ---------- MSI support data (public API behind the msi.com support pages)
+  # One call per tab: type=driver or type=bios. Every file carries a SHA-256 hash.
+  function Get-FsMsiPanel([string]$Slug, [string]$Type) {
+    try { $r = Invoke-RestMethod "$MsiApi`?product=$([uri]::EscapeDataString($Slug))&type=$Type" -TimeoutSec 30 }
+    catch { throw "MSI lookup for '$Slug' failed: $($_.Exception.Message)" }
+    if ("$($r.status.code)" -ne '200' -or -not $r.result.downloads) { throw "MSI doesn't know the model '$Slug'." }
+    $dl = $r.result.downloads
+    # downloads = { type_title: [names], os: [...], <name>: [files] }
+    foreach ($t in @($dl.type_title)) { foreach ($f in @($dl.$t)) { if ($f.download_url) { [pscustomobject]@{ Type = "$t"; File = $f } } } }
+  }
+  function Convert-FsMsiFile($f) {
+    if (-not $f) { return $null }
+    $url = "$($f.download_url)"
+    $sha = ''
+    if ("$($f.download_sha256)" -match '\b([0-9A-Fa-f]{64})\b') { $sha = $Matches[1].ToUpper() }   # "SHA-256:5a7a...<br>"
+    $title = "$($f.download_title)".Trim()
+    if (-not $title) { $title = "$($f.type_title) $($f.download_version)".Trim() }
+    [pscustomobject]@{
+      Source   = 'MSI'
+      Title    = $title
+      Version  = "$($f.download_version)".Trim()
+      Size     = $(if ($f.download_size) { '{0:N1} MB' -f ([double]$f.download_size / 1MB) } else { '' })
+      Date     = "$($f.download_release)".Trim()
+      Url      = $url
+      Sha256   = $sha
+      FileName = [IO.Path]::GetFileName(([uri]$url).AbsolutePath)
+    }
+  }
+  function Get-FsMsiDrivers([string]$Slug) {
+    # MSI groups by its own tabs ("LAN Drivers" holds Ethernet, Wi-Fi and Bluetooth), so sort the
+    # files into the same categories the ASUS API uses, which is what the driver plan picks from.
+    $map = @{}
+    foreach ($e in (Get-FsMsiPanel $Slug 'driver')) {
+      $f = $e.File
+      if ($f.os -and "$($f.os)" -notmatch 'Win11') { continue }
+      $t = "$($f.download_title)"
+      $cat = if     ($t -match 'Bluetooth')                  { 'Bluetooth' }
+             elseif ($t -match 'Wi-?Fi|WLAN|Wireless')       { 'Wireless' }
+             elseif ($e.Type -match 'Audio')                 { 'Audio' }
+             elseif ($e.Type -match 'VGA')                   { 'VGA' }
+             elseif ($t -match 'UCM|USB-?C|\bITE\b')         { 'USB' }
+             elseif ($e.Type -match 'Chipset')               { 'Chipset' }
+             elseif ($e.Type -match 'LAN')                   { 'LAN' }
+             else                                            { $e.Type }
+      if (-not $map.ContainsKey($cat)) { $map[$cat] = New-Object System.Collections.ArrayList }
+      [void]$map[$cat].Add((Convert-FsMsiFile $f))
+    }
+    $out = @{}
+    foreach ($k in @($map.Keys)) { $out[$k] = @($map[$k] | Sort-Object Date -Descending) }
+    $out
+  }
+  function Get-FsMsiBios($Sys) {
+    $files = @(Get-FsMsiPanel $Sys.BoardSlug 'bios' | ForEach-Object { $_.File } |
+      Where-Object { "$($_.download_version) $($_.download_title)" -notmatch 'beta' } |
+      Sort-Object download_release -Descending)
+    if (-not $files.Count) { throw "No BIOS data for '$($Sys.BoardSlug)'." }
+    # MSI BIOS versions start with the board number from the product name: MS-7D75 -> 7D75v1R3.
+    # If they don't match, the name lookup found a different board, so offer nothing.
+    if ($Sys.MsiBoardId -and "$($files[0].download_version)" -match '^([0-9A-Z]{4})v' -and $Matches[1] -ne $Sys.MsiBoardId) {
+      throw "MSI's BIOS for '$($Sys.BoardSlug)' is for board MS-$($Matches[1]), but this board is MS-$($Sys.MsiBoardId). Check the MSI support page by hand." }
+    $l = Convert-FsMsiFile $files[0]
+    $l | Add-Member -NotePropertyName Versions -NotePropertyValue @($files | ForEach-Object { "$($_.download_version)" })
+    $l
+  }
+  function ConvertTo-FsMsiBiosKey([string]$v) {
+    # "7D75v1R3" (download) and "1.R3" (what the board reports) both become "1R3"; "1.A0" and "1A" both "1A".
+    $k = ($v -replace '^[0-9A-Z]{4}v', '' -replace '\(.*$', '' -replace '[^0-9A-Za-z]', '').ToUpper()
+    if ($k.Length -gt 2) { $k = $k.TrimEnd('0') }
+    $k
+  }
+
+  # ---------- one entry point per vendor with direct downloads
+  function Get-FsBoardDrivers($Sys) {
+    if ($Sys.BoardVendor -eq 'ASUS') { return (Get-FsAsusDrivers $Sys.BoardSlug) }
+    if ($Sys.BoardVendor -eq 'MSI')  { return (Get-FsMsiDrivers $Sys.BoardSlug) }
+    $null
+  }
+  function Get-FsBoardBios($Sys) {
+    if ($Sys.BoardVendor -eq 'ASUS') { return (Get-FsAsusBios $Sys.BoardSlug) }
+    if ($Sys.BoardVendor -eq 'MSI')  { return (Get-FsMsiBios $Sys) }
+    $null
+  }
+  function Compare-FsBios($Sys, $Latest) {
+    # 'newer' = an update is available, 'same' = up to date, 'unknown' = versions can't be compared
+    if (-not $Latest) { return 'unknown' }
+    if ($Latest.Source -eq 'MSI') {
+      # MSI versions mix digits and letters, so use MSI's own release order instead of guessing.
+      $cur = ConvertTo-FsMsiBiosKey $Sys.BiosVersion
+      $keys = @($Latest.Versions | ForEach-Object { ConvertTo-FsMsiBiosKey $_ })
+      if (-not $cur) { return 'unknown' }
+      $at = [array]::IndexOf($keys, $cur)
+      if ($at -eq 0) { return 'same' }
+      if ($at -gt 0) { return 'newer' }
+      return 'unknown'
+    }
+    $cur = 0; $new = 0
+    if ([int]::TryParse($Sys.BiosVersion, [ref]$cur) -and [int]::TryParse($Latest.Version, [ref]$new)) {
+      if ($new -gt $cur) { return 'newer' }
+      return 'same'
+    }
+    'unknown'
   }
 
   # ---------- driver plan: which steps, which state, which package
@@ -194,16 +304,16 @@ $FsLib = {
     $uninst = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
                                  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
                 Where-Object { $_.DisplayName })
-    $asus = $null; $asusErr = $null
-    if ($Sys.BoardVendor -eq 'ASUS') {
-      try { Send-Log "Getting the driver list for $($Sys.BoardModel) from ASUS (rog.asus.com)..."; $asus = Get-FsAsusDrivers $Sys.AsusSlug }
-      catch { $asusErr = $_.Exception.Message; Send-Log "ASUS lookup failed: $asusErr" }
+    $pkgs = $null; $src = $null; $srcErr = $null
+    if ($BoardSources -contains $Sys.BoardVendor) {
+      try { Send-Log "Getting the driver list for $($Sys.BoardModel) from $($Sys.BoardVendor)..."; $pkgs = Get-FsBoardDrivers $Sys; $src = $Sys.BoardVendor }
+      catch { $srcErr = $_.Exception.Message; Send-Log "$($Sys.BoardVendor) lookup failed: $srcErr" }
     }
 
     function Pick([string]$Cat, [string]$Rx, [string]$NotRx) {
-      if (-not $asus -or -not $asus.ContainsKey($Cat)) { return $null }
-      foreach ($f in $asus[$Cat]) {   # ASUS lists the newest version first
-        if ("$($f.Title)" -match $Rx -and (-not $NotRx -or "$($f.Title)" -notmatch $NotRx)) { return (Convert-FsAsusFile $f) } }
+      if (-not $pkgs -or -not $pkgs.ContainsKey($Cat)) { return $null }
+      foreach ($f in $pkgs[$Cat]) {   # newest version first
+        if ("$($f.Title)" -match $Rx -and (-not $NotRx -or "$($f.Title)" -notmatch $NotRx)) { return $f } }
       $null
     }
     function DevInfo($d) {
@@ -238,7 +348,7 @@ $FsLib = {
         Devices = @($Devs | ForEach-Object { $_.Name } | Select-Object -Unique); State = $State; Installed = $Installed
         Packages = $p; LinkText = $LinkText; LinkUrl = $LinkUrl })
     }
-    $vendorRx = @{ 'MediaTek' = 'MediaTek|MTK'; 'Qualcomm' = 'QCA|Qualcomm'; 'Intel' = 'Intel'; 'Realtek' = 'Realtek'; 'Marvell' = 'Marvell|Aquantia' }
+    $vendorRx = @{ 'MediaTek' = 'MediaTek|MTK|AMD'; 'Qualcomm' = 'QCA|Qualcomm'; 'Intel' = 'Intel'; 'Realtek' = 'Realtek'; 'Marvell' = 'Marvell|Aquantia' }
 
     # 1) chipset
     $chipDevs = @($all | Where-Object { $_.Status -eq 'Error' -and $_.Class -notin 'Display','Net','Bluetooth','MEDIA','UCM' -and
@@ -324,7 +434,7 @@ $FsLib = {
         [pscustomobject]@{ Name = $_.Name; Vendor = (Get-FsVendor $_.InstanceId); InstanceId = $_.InstanceId
           Problem = $(if ($ProblemText.ContainsKey($code)) { $ProblemText[$code] } else { "Error code $code" }) } })
 
-    [pscustomobject]@{ Steps = $steps.ToArray(); Other = $other; IsAsus = [bool]$asus; AsusError = $asusErr }
+    [pscustomobject]@{ Steps = $steps.ToArray(); Other = $other; Source = $src; SourceError = $srcErr }
   }
 
 
@@ -404,11 +514,11 @@ $FsLib = {
     Invoke-WebRequest -Uri $Pkg.Url -OutFile $zip -UseBasicParsing
     if ($Pkg.Sha256) {
       $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToUpper()
-      Send-Log "   SHA-256 from ASUS: $($Pkg.Sha256)"
+      Send-Log "   SHA-256 from $($Pkg.Source): $($Pkg.Sha256)"
       Send-Log "   SHA-256 of file:   $h"
       if ($h -ne $Pkg.Sha256) { Remove-Item $zip -Force; Send-Log '   Hash does not match. File deleted, nothing was run.'; return $null }
       Send-Log '   Hash matches, the file is unchanged.'
-    } else { Send-Log '   ASUS provides no hash for this file.' }
+    } else { Send-Log "   $($Pkg.Source) provides no hash for this file." }
     $out = Join-Path $Dir ([IO.Path]::GetFileNameWithoutExtension($Pkg.FileName))
     if ($zip -match '\.zip$') { Expand-Archive -Path $zip -DestinationPath $out -Force; Send-Log "   Unpacked to $out" } else { $out = $Dir }
     $out
@@ -519,11 +629,12 @@ $JobScan = {
     Send-Log 'Reading hardware (motherboard, BIOS, CPU, graphics, memory)...'
     $sys = Get-FsSystemInfo
     $Q.Enqueue(@{ T = 'sysinfo'; Data = $sys })
-    if ($sys.BoardVendor -eq 'ASUS') {
-      Send-Log 'Checking ASUS for the latest BIOS...'
-      try { $Q.Enqueue(@{ T = 'bios'; Latest = (Get-FsAsusBios $sys.AsusSlug) }) }
+    if ($BoardSources -contains $sys.BoardVendor) {
+      Send-Log "Checking $($sys.BoardVendor) for the latest BIOS..."
+      # compared here: Compare-FsBios lives in this library, which the window itself doesn't load
+      try { $lb = Get-FsBoardBios $sys; $Q.Enqueue(@{ T = 'bios'; Latest = $lb; State = (Compare-FsBios $sys $lb) }) }
       catch { $Q.Enqueue(@{ T = 'bios'; Latest = $null; Error = $_.Exception.Message }) }
-    } else { $Q.Enqueue(@{ T = 'bios'; Latest = $null; Error = 'BIOS check is only available for ASUS boards so far.' }) }
+    } else { $Q.Enqueue(@{ T = 'bios'; Latest = $null; Error = 'BIOS check is only available for ASUS and MSI boards so far.' }) }
   } catch { $Q.Enqueue(@{ T = 'error'; Text = "Hardware detection: $($_.Exception.Message)" }) }
 }
 
@@ -547,6 +658,10 @@ $JobDriverInstall = {
     if (-not $dir) { St 'Hash mismatch, cancelled'; $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $false }); return }
     $setup = Get-ChildItem $dir -Recurse -Filter 'AsusSetup.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $setup) { $setup = Get-ChildItem $dir -Recurse -Include 'Setup.exe','Install.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if (-not $setup) {   # MSI packages often hold a single, differently named installer
+      $exes = @(Get-ChildItem $dir -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue)
+      if ($exes.Count -eq 1) { $setup = $exes[0] }
+    }
     if (-not $setup) {
       St 'No installer found, opening the folder'
       Send-Log "   No installer in the package. Opening $dir"
@@ -1511,8 +1626,10 @@ if ($SelfTest) {
   "Debloat:   $($bloat.Count) of $($BloatList.Count) on this PC" + $(if ($bloat.Count) { ': ' + (@($BloatList | Where-Object { $bloat.ContainsKey($_.Key) } | ForEach-Object { $_.Title }) -join ', ') } else { '' })
   "Mode:      admin=$IsAdmin  programdata-copy=$IsInstalledCopy  removable=$IsRemovable"
   $sys = Get-FsSystemInfo
-  ''; $sys | Format-List Board, AsusSlug, BiosVersion, Cpu, CpuVendor, MainGpu, Ram, Os
-  if ($sys.BoardVendor -eq 'ASUS') { $b = Get-FsAsusBios $sys.AsusSlug; "ASUS BIOS: $($b.Version) from $($b.Date), $($b.Size), SHA-256: $([bool]$b.Sha256)" }
+  ''; $sys | Format-List Board, BoardSlug, MsiBoardId, BiosVersion, Cpu, CpuVendor, MainGpu, Ram, Os
+  if ($BoardSources -contains $sys.BoardVendor) {
+    $b = Get-FsBoardBios $sys
+    "$($b.Source) BIOS: $($b.Version) from $($b.Date), $($b.Size), SHA-256: $([bool]$b.Sha256), compared with installed: $(Compare-FsBios $sys $b)" }
   $plan = Get-FsDriverPlan $sys
   ''; 'Driver plan:'
   foreach ($s in $plan.Steps) {
@@ -1574,6 +1691,7 @@ $script:WingetPath  = $null
 $script:SysInfo     = $null
 $script:Plan        = $null
 $script:BiosLatest  = $null
+$script:BiosState   = $null
 $script:AppsRunning = $false
 $script:UpgRunning  = $false
 $script:UpgScanning = $false
@@ -1648,7 +1766,8 @@ function Show-SysInfo($i) {
   Start-FsJob 'drivers' $JobDrivers $i
 }
 
-$BiosHelpText = @'
+$BiosHelpText = @{
+  'ASUS' = @'
 1.  Format a USB stick as FAT32 (right-click it in File Explorer > Format > FAT32).
 2.  Copy the .CAP file from the opened folder to the root of the stick.
 3.  Restart the PC and press Delete during start-up to open the BIOS.
@@ -1656,6 +1775,15 @@ $BiosHelpText = @'
 5.  Don't turn the PC off during the update. It restarts a few times on its own.
 6.  The update resets all BIOS settings, so turn EXPO/DOCP for your memory back on afterwards.
 '@
+  'MSI' = @'
+1.  Format a USB stick as FAT32 (right-click it in File Explorer > Format > FAT32).
+2.  Copy the BIOS file from the opened folder to the root of the stick. It's named like E7D75AMS.1R3 (not the .txt file).
+3.  Restart the PC and press Delete during start-up to open the BIOS.
+4.  Click M-FLASH, confirm the restart into flash mode, then pick the file on the stick.
+5.  Don't turn the PC off during the update. It restarts on its own when it's done.
+6.  The update resets all BIOS settings, so turn EXPO/XMP for your memory back on afterwards.
+'@
+}
 
 function Show-Bios($m) {
   $i = $script:SysInfo
@@ -1666,21 +1794,27 @@ function Show-Bios($m) {
   }
   $l = $m.Latest
   $script:BiosLatest = $l
-  $cur = 0; $new = 0
-  $comparable = [int]::TryParse($i.BiosVersion, [ref]$cur) -and [int]::TryParse($l.Version, [ref]$new)
-  if ($comparable -and $new -gt $cur) {
+  $script:BiosState = $m.State
+  $ui.BiosHelp.Text = $BiosHelpText[$l.Source]
+  if ($script:BiosState -eq 'newer') {
     $ui.BiosState.Text = "Update available: $($i.BiosVersion) to $($l.Version)"
     $ui.BiosState.Foreground = Br $C_WARN
     $ui.BiosDetail.Text = "Released $($l.Date), $($l.Size). Usually improves stability and memory compatibility. The file is checked against its SHA-256 hash before it's unpacked."
     $ui.BtnBiosDownload.Visibility = 'Visible'
     $ui.BtnBiosHelp.Visibility = 'Visible'
-    Write-FsLog "BIOS: installed $($i.BiosVersion), ASUS has $($l.Version) from $($l.Date)."
-  } else {
+    Write-FsLog "BIOS: installed $($i.BiosVersion), $($l.Source) has $($l.Version) from $($l.Date)."
+  } elseif ($script:BiosState -eq 'same') {
     $ui.BiosState.Text = "Up to date (version $($i.BiosVersion))"
     $ui.BiosState.Foreground = Br $C_OK
-    $ui.BiosDetail.Text = "Latest from ASUS: $($l.Version), released $($l.Date)."
+    $ui.BiosDetail.Text = "Latest from $($l.Source): $($l.Version), released $($l.Date)."
+  } else {
+    # can't tell the two versions apart reliably: show both and let the user decide
+    $ui.BiosState.Text = "Version $($i.BiosVersion)"
+    $ui.BiosDetail.Text = "Latest from $($l.Source): $($l.Version), released $($l.Date), $($l.Size). Baze can't compare this with the installed version, so check which one is newer before updating."
+    $ui.BtnBiosDownload.Visibility = 'Visible'
+    $ui.BtnBiosHelp.Visibility = 'Visible'
+    Write-FsLog "BIOS: installed $($i.BiosVersion), $($l.Source) has $($l.Version) from $($l.Date) (not comparable)."
   }
-  $ui.BiosHelp.Text = $BiosHelpText
 }
 
 # ---------------------------------------------------------------- drivers (timeline)
@@ -1692,9 +1826,9 @@ function Show-Drivers($plan) {
   $open = @($steps | Where-Object { $_.State -ne 'ok' }).Count
   $ui.DrvHeadline.Text = if ($open -eq 0) { 'All set.' } elseif ($open -eq 1) { '1 thing left to do.' } else { "$open things left to do." }
   $intro = if ($open -eq 0) { 'Every important driver is installed.' } else { 'Work from top to bottom; the order matters.' }
-  if ($plan.IsAsus) { $intro += ' Packages come straight from ASUS and are checked against their SHA-256 hash before they run.' }
-  elseif ($plan.AsusError) { $intro += " (ASUS lookup failed: $($plan.AsusError))" }
-  elseif ($script:SysInfo.BoardVendor -ne 'ASUS') { $intro += " There's no direct download for your board yet, so the buttons open the manufacturer's driver page." }
+  if ($plan.Source) { $intro += " Packages come straight from $($plan.Source) and are checked against their SHA-256 hash before they run." }
+  elseif ($plan.SourceError) { $intro += " ($($script:SysInfo.BoardVendor) lookup failed: $($plan.SourceError))" }
+  else { $intro += " There's no direct download for your board yet, so the buttons open the manufacturer's driver page." }
   $ui.DrvIntro.Text = $intro
 
   $n = 0
@@ -1751,7 +1885,7 @@ function Show-Drivers($plan) {
       $bsp = New-Object Windows.Controls.StackPanel
       [void]$bsp.Children.Add((New-Text $p.Title 13 '#FFFFFF' -Wrap))
       $shaTxt = if ($p.Sha256) { 'hash checked before it runs' } else { 'no hash provided' }
-      [void]$bsp.Children.Add((New-Text "ASUS  /  version $($p.Version)  /  $($p.Size)  /  $($p.Date)  /  $shaTxt" 11.5 $C_FAINT -Wrap))
+      [void]$bsp.Children.Add((New-Text "$($p.Source)  /  version $($p.Version)  /  $($p.Size)  /  $($p.Date)  /  $shaTxt" 11.5 $C_FAINT -Wrap))
       $det = New-Text "Source: $($p.Url)`nSHA-256: $(if ($p.Sha256) { $p.Sha256 } else { '-' })" 11 $C_FAINT -Wrap
       $det.FontFamily = New-Object Windows.Media.FontFamily('Cascadia Mono, Consolas'); $det.Margin = Th 0 6 0 0; $det.Visibility = 'Collapsed'
       $lnk = New-Btn 'Details' 'Link'; $lnk.Margin = Th 0 5 0 0; $lnk.HorizontalAlignment = 'Left'; $lnk.FontSize = 11.5; $lnk.Tag = $det
@@ -2323,8 +2457,9 @@ function Update-FinishSummary {
   elseif ($r.Reverted.Count) { & $add 'idle' 'Settings' 'No changes active' ($sd -join '.  ') }
   else { & $add 'idle' 'Settings' 'Nothing changed' '' }
 
-  if ($script:BiosLatest -and $ui.BtnBiosDownload.Visibility -eq 'Visible') { & $add 'warn' 'BIOS' "Update available ($($script:SysInfo.BiosVersion) to $($script:BiosLatest.Version))" 'Download and steps are on the Overview page.' }
-  elseif ($script:BiosLatest) { & $add 'ok' 'BIOS' 'Up to date' "Version $($script:SysInfo.BiosVersion)" }
+  if ($script:BiosLatest -and $script:BiosState -eq 'newer') { & $add 'warn' 'BIOS' "Update available ($($script:SysInfo.BiosVersion) to $($script:BiosLatest.Version))" 'Download and steps are on the Overview page.' }
+  elseif ($script:BiosLatest -and $script:BiosState -eq 'same') { & $add 'ok' 'BIOS' 'Up to date' "Version $($script:SysInfo.BiosVersion)" }
+  elseif ($script:BiosLatest) { & $add 'idle' 'BIOS' "Version $($script:SysInfo.BiosVersion)" "Latest from $($script:BiosLatest.Source): $($script:BiosLatest.Version). Couldn't compare automatically." }
 
   if ($r.Reboot) { & $add 'warn' 'Restart' 'Recommended' 'Some drivers or apps only finish setting up after a restart.'; $ui.ChkReboot.IsChecked = $true }
 
@@ -2358,7 +2493,7 @@ pre{white-space:pre-wrap;font-family:"Cascadia Mono",Consolas,monospace;font-siz
     foreach ($row in @(@('Motherboard', $i.Board), @('BIOS', $i.Bios), @('Processor', $i.Cpu), @('Graphics', ($i.Gpu -replace "`n", ', ')), @('Memory', $i.Ram), @('Windows', $i.Os))) {
       [void]$sb.Append("<tr><th>$(ConvertTo-Html $row[0])</th><td>$(ConvertTo-Html $row[1])</td></tr>")
     }
-    if ($script:BiosLatest) { [void]$sb.Append("<tr><th>Latest BIOS (ASUS)</th><td>$(ConvertTo-Html $script:BiosLatest.Version), released $(ConvertTo-Html $script:BiosLatest.Date)</td></tr>") }
+    if ($script:BiosLatest) { [void]$sb.Append("<tr><th>Latest BIOS ($(ConvertTo-Html $script:BiosLatest.Source))</th><td>$(ConvertTo-Html $script:BiosLatest.Version), released $(ConvertTo-Html $script:BiosLatest.Date)</td></tr>") }
     [void]$sb.Append('</table></div>')
   }
   if ($script:Plan) {
