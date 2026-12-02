@@ -486,7 +486,8 @@ $JobScan = {
     $Q.Enqueue(@{ T = 'sysinfo'; Data = $sys })
     if ($BoardSources -contains $sys.BoardVendor) {
       Send-Log "Checking $($sys.BoardVendor) for the latest BIOS..."
-      try { $Q.Enqueue(@{ T = 'bios'; Latest = (Get-FsBoardBios $sys) }) }
+      # compared here: Compare-FsBios lives in this library, which the window itself doesn't load
+      try { $lb = Get-FsBoardBios $sys; $Q.Enqueue(@{ T = 'bios'; Latest = $lb; State = (Compare-FsBios $sys $lb) }) }
       catch { $Q.Enqueue(@{ T = 'bios'; Latest = $null; Error = $_.Exception.Message }) }
     } else { $Q.Enqueue(@{ T = 'bios'; Latest = $null; Error = 'BIOS check is only available for ASUS and MSI boards so far.' }) }
   } catch { $Q.Enqueue(@{ T = 'error'; Text = "Hardware detection: $($_.Exception.Message)" }) }
@@ -1402,7 +1403,7 @@ function Show-Bios($m) {
   }
   $l = $m.Latest
   $script:BiosLatest = $l
-  $script:BiosState = Compare-FsBios $i $l
+  $script:BiosState = $m.State
   $ui.BiosHelp.Text = $BiosHelpText[$l.Source]
   if ($script:BiosState -eq 'newer') {
     $ui.BiosState.Text = "Update available: $($i.BiosVersion) to $($l.Version)"
