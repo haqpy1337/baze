@@ -366,6 +366,80 @@ $FsLib = {
     if ($zip -match '\.zip$') { Expand-Archive -Path $zip -DestinationPath $out -Force; Send-Log "   Unpacked to $out" } else { $out = $Dir }
     $out
   }
+
+  # ---------- driver installers: run them without hanging forever
+  function Stop-FsProcessTree([int]$Id) {
+    foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$Id" -ErrorAction SilentlyContinue)) {
+      Stop-FsProcessTree ([int]$c.ProcessId) }
+    Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+  }
+  function Format-FsElapsed([TimeSpan]$T) { '{0}:{1:00}' -f [int][Math]::Floor($T.TotalMinutes), $T.Seconds }
+
+  # Waits for this one process only (Start-Process -Wait also waits for every program the installer
+  # leaves running in the background, e.g. audio helpers, and then never returns).
+  # Returns the exit code, or $null when the time ran out and the installer was stopped.
+  function Wait-FsInstaller($Proc, [int]$TimeoutMin, [string]$Text, [scriptblock]$Status) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $lastMin = 0
+    while (-not $Proc.WaitForExit(1000)) {
+      if ($sw.Elapsed.Seconds % 5 -eq 0) { & $Status "$Text ($(Format-FsElapsed $sw.Elapsed))" }
+      $min = [int][Math]::Floor($sw.Elapsed.TotalMinutes)
+      if ($min -gt $lastMin) { $lastMin = $min; Send-Log "   Still running after $min min..." }
+      if ($TimeoutMin -gt 0 -and $sw.Elapsed.TotalMinutes -ge $TimeoutMin) {
+        Send-Log "   No progress after $TimeoutMin minutes. Stopping the installer."
+        Stop-FsProcessTree $Proc.Id
+        return $null
+      }
+    }
+    $Proc.ExitCode
+  }
+
+  # Plan B: hand the .inf files of the package straight to Windows (pnputil), no installer window at all.
+  # Returns $true when Windows installed the driver on at least one device.
+  function Install-FsInfDrivers([string]$Dir, [scriptblock]$Status) {
+    $infs = @(Get-ChildItem $Dir -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue)
+    if (-not $infs.Count) { Send-Log '   The package has no .inf files, so Windows cannot install it directly.'; return $false }
+    $pnp = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+    $log = Join-Path $WorkDir 'pnputil.log'
+    Send-Log "   Installing $($infs.Count) driver file(s) directly with Windows (pnputil)..."
+    $p = Start-Process -FilePath $pnp -ArgumentList @('/add-driver', "`"$(Join-Path $Dir '*.inf')`"", '/subdirs', '/install') `
+           -PassThru -NoNewWindow -RedirectStandardOutput $log
+    [void]$p.Handle   # keeps the exit code readable after the process ends
+    $code = Wait-FsInstaller $p 10 'Installing directly with Windows' $Status
+    foreach ($l in @(Get-Content $log -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Total|Added|Installed|Failed|reboot|restart' } | Select-Object -Last 6)) {
+      Send-Log "   pnputil: $($l.Trim())" }
+    if ($null -eq $code) { return $false }
+    switch ($code) {
+      0       { Send-Log '   Windows installed the driver.'; return $true }
+      3010    { Send-Log '   Windows installed the driver, a restart finishes it.'; return $true }
+      259     { Send-Log '   Windows added the driver, but no device here needed it (already up to date or not matching).'; return $false }
+      default { Send-Log "   pnputil ended with code $code."; return $false }
+    }
+  }
+
+  # Runs a driver package. ASUS packages (AsusSetup.exe) run silently with -s, so nothing has to be
+  # clicked and no hidden window can block them; if they hang or fail, the .inf files go to Windows directly.
+  function Invoke-FsDriverSetup($Setup, [string]$Dir, [scriptblock]$Status) {
+    $silent = $Setup.Name -ieq 'AsusSetup.exe'
+    $argv = @(); if ($silent) { $argv = @('-s') }
+    $text = $(if ($silent) { 'Installing silently, no clicks needed' } else { 'Installer is running, confirm the steps in its window' })
+    Send-Log ("   Running: $($Setup.FullName) $($argv -join ' ')".TrimEnd())
+    & $Status "$text..."
+    $sp = @{ FilePath = $Setup.FullName; WorkingDirectory = $Setup.DirectoryName; PassThru = $true }
+    if ($argv.Count) { $sp.ArgumentList = $argv }
+    $p = Start-Process @sp
+    [void]$p.Handle
+    # silent runs get 10 minutes; a window the user clicks through may take longer, so give it an hour
+    $code = Wait-FsInstaller $p $(if ($silent) { 10 } else { 60 }) $text $Status
+    if ($null -ne $code) { Send-Log "   Installer finished (exit code $code)." }
+    if ($code -in 0, 3010, 1641) { return @{ Ok = $true; Text = "Installer finished (exit code $code)" } }
+    $why = $(if ($null -eq $code) { 'Installer hung and was stopped' } else { "Installer ended with code $code" })
+    Send-Log "   $why. Trying the direct way instead."
+    if (Install-FsInfDrivers $Dir $Status) { return @{ Ok = $true; Text = "$why, installed directly with Windows instead" } }
+    # Non-silent installers may use their own exit codes; keep the old behaviour and trust them.
+    if ($null -ne $code -and -not $silent) { return @{ Ok = $true; Text = "Installer finished (exit code $code)" } }
+    @{ Ok = $false; Text = "$why. Restart the PC and try again, or install it from the folder in the log." }
+  }
 }
 
 # ================================================================= background jobs
@@ -408,12 +482,10 @@ $JobDriverInstall = {
       Start-Process explorer.exe $dir
       $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $false }); return
     }
-    St 'Installer is running, confirm the steps in its window...'
-    Send-Log "   Running: $($setup.FullName)"
-    $p = Start-Process -FilePath $setup.FullName -WorkingDirectory $setup.DirectoryName -Wait -PassThru
-    Send-Log "   Installer finished (exit code $($p.ExitCode))."
-    St "Installer finished (exit code $($p.ExitCode))"
-    $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $true; Title = $pk.Title })
+    $r = Invoke-FsDriverSetup $setup $dir ${function:St}
+    if (-not $r.Ok) { Send-Log "   Package folder: $dir" }
+    St $r.Text
+    $Q.Enqueue(@{ T = 'drv-done'; Key = $key; File = $pk.FileName; Ok = $r.Ok; Title = $pk.Title })
   } catch {
     Send-Log "   Failed: $($_.Exception.Message)"
     St "Failed: $($_.Exception.Message)"
