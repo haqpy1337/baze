@@ -349,6 +349,53 @@ $FsLib = {
     , @(foreach ($s in $j.Sources) { foreach ($p in $s.Packages) { $p.PackageIdentifier } })
   }
 
+  # ---------- app updates: winget has no machine-readable output for "upgrade", so its table is read
+  # by column position. The header line above the dashes says where each column starts, which works
+  # in every display language (the column names themselves are translated).
+  function ConvertTo-FsScreenLine([string]$Line) {
+    # progress spinners are redrawn with carriage returns: keep only what was left on screen
+    $l = $Line -replace '\x1B\[[0-9;?]*[A-Za-z]', ''
+    $seg = @($l -split "`r" | Where-Object { $_.Trim() })
+    if ($seg.Count) { $seg[-1].TrimEnd() } else { '' }
+  }
+  function ConvertFrom-FsUpgradeTable([string[]]$Lines) {
+    $rows = @(foreach ($l in $Lines) { ConvertTo-FsScreenLine $l })
+    $dash = -1
+    for ($i = 1; $i -lt $rows.Count; $i++) { if ($rows[$i] -match '^-{10,}$') { $dash = $i; break } }
+    if ($dash -lt 1) { return }   # no table: nothing to update
+    # Name, Id, Version, Available and (without --source) Source
+    $starts = @([regex]::Matches($rows[$dash - 1], '\S+') | ForEach-Object { $_.Index })
+    if ($starts.Count -lt 4 -or $starts.Count -gt 5) { throw "unexpected table layout from winget: '$($rows[$dash - 1])'" }
+    $list = New-Object System.Collections.ArrayList
+    for ($i = $dash + 1; $i -lt $rows.Count; $i++) {
+      $l = $rows[$i]
+      if (-not $l.Trim()) { break }   # end of the first table; a second one lists pinned packages, which are skipped
+      $c = @(for ($k = 0; $k -lt $starts.Count; $k++) {
+        $from = $starts[$k]
+        $to = if ($k + 1 -lt $starts.Count) { [math]::Min($starts[$k + 1], $l.Length) } else { $l.Length }
+        if ($from -ge $to) { '' } else { $l.Substring($from, $to - $from).Trim() } })
+      if (-not $c[1] -or $c[1] -match '\s' -or -not $c[3]) { continue }   # footer such as "3 upgrades available."
+      [void]$list.Add([pscustomobject]@{
+        Name = $c[0]; Id = $c[1]; Version = $c[2]; Available = $c[3]
+        Source = $(if ($c.Count -gt 4) { $c[4] } else { '' })
+        Truncated = $c[1].EndsWith([string][char]0x2026)   # winget shortens long IDs with an ellipsis
+      })
+    }
+    $list.ToArray()   # callers wrap the result in @()
+  }
+  function Get-FsUpgrades([string]$Winget, [string]$Dir) {
+    $f = Join-Path $Dir 'winget_upgrade_list.txt'
+    Remove-Item $f -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath $Winget -ArgumentList @('upgrade', '--accept-source-agreements', '--disable-interactivity') `
+           -Wait -PassThru -NoNewWindow -RedirectStandardOutput $f
+    $lines = @(Get-Content $f -Encoding UTF8 -ErrorAction SilentlyContinue)
+    # winget itself goes last: updating it replaces the program that runs the other updates
+    $raw = ConvertFrom-FsUpgradeTable $lines
+    $list = @($raw | Sort-Object @{ Expression = { $_.Id -eq 'Microsoft.AppInstaller' } }, Name)
+    $last = @($lines | ForEach-Object { ConvertTo-FsScreenLine $_ } | Where-Object { $_ }) | Select-Object -Last 1
+    [pscustomobject]@{ List = $list; Code = $p.ExitCode; Text = "$last"; File = $f }
+  }
+
   function Save-FsVerified($Pkg, [string]$Dir) {
     # Downloads a package, checks its SHA-256 hash and unpacks it. Returns the folder, or $null.
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
@@ -664,6 +711,42 @@ $JobDebloat = {
   }
   Send-Log 'All selected apps processed.'
   $Q.Enqueue(@{ T = 'deb-done' })
+}
+
+$JobUpgradeScan = {
+  try {
+    Send-Log 'Looking for app updates (winget upgrade)...'
+    $r = Get-FsUpgrades $Arg $WorkDir
+    $Q.Enqueue(@{ T = 'upg-result'; Data = @($r.List); Code = $r.Code; Text = $r.Text; File = $r.File })
+  } catch { $Q.Enqueue(@{ T = 'upg-result'; Data = @(); Error = "Couldn't read the updates from winget: $($_.Exception.Message)" }) }
+}
+
+$JobUpgrade = {
+  $n = 0; $total = @($Arg.Pkgs).Count
+  foreach ($a in $Arg.Pkgs) {
+    $n++
+    Send-Log "Updating $($a.Name) from $($a.Version) to $($a.Available) ($n of $total)..."
+    $Q.Enqueue(@{ T = 'upg'; Id = $a.Id; State = 'running' })
+    $log = Join-Path $WorkDir ('winget_upgrade_' + ($a.Id -replace '[^\w\.-]', '_') + '.log')
+    $wargs = @('upgrade', '--id', $a.Id, '--exact', '--silent',
+               '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+    if ($a.Source) { $wargs += @('--source', $a.Source) }
+    Send-Log "   Command: winget $($wargs -join ' ')"
+    try {
+      $p = Start-Process -FilePath $Arg.Winget -ArgumentList $wargs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log
+      $code = $p.ExitCode
+    } catch { $code = -1; Add-Content -Path $log -Value $_.Exception.Message }
+    $state = switch ($code) {
+      0           { 'ok' }
+      3010        { 'ok-reboot' }
+      -1978335189 { 'current' }   # 0x8A15002B: no applicable update (already updated in the meantime)
+      -1978335212 { 'notfound' }  # 0x8A150014: package not found
+      default     { 'fail' }
+    }
+    $Q.Enqueue(@{ T = 'upg'; Id = $a.Id; State = $state; Code = $code; Log = $log })
+  }
+  Send-Log 'All selected updates processed.'
+  $Q.Enqueue(@{ T = 'upg-done' })
 }
 
 $JobSettings = {
@@ -1240,12 +1323,30 @@ $Xaml = @'
         <!-- 3 apps -->
         <Grid x:Name="PageApps" Visibility="Collapsed">
           <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <ScrollViewer x:Name="AppsScroll" VerticalScrollBarVisibility="Auto">
             <StackPanel Margin="56,34,48,10" MaxWidth="1000">
               <TextBlock Text="APPS" Style="{StaticResource Kicker}"/>
               <TextBlock Text="Pick what you need." Style="{StaticResource Display}" Margin="0,4,0,6"/>
               <TextBlock x:Name="AppsSub" Text="Everything comes from the publisher via winget or the Microsoft Store, always in the latest version." Style="{StaticResource Lead}" Margin="0,0,0,10"/>
               <StackPanel x:Name="AppPanel"/>
+              <!-- updates for everything already on the PC (winget upgrade), not only the apps above -->
+              <TextBlock Text="UPDATES" Style="{StaticResource Kicker}" Margin="6,26,0,10"/>
+              <Border Style="{StaticResource Sheet}" Padding="24,16" Margin="0,0,8,18">
+                <StackPanel>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="Newer versions of apps that are already on this PC, including ones Baze didn't install (for example from the PC maker or installed by hand)." Style="{StaticResource Small}" FontSize="13.5" Foreground="#F7F5FF" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal">
+                      <Button x:Name="BtnUpgPick" Style="{StaticResource Link}" Content="Select none" VerticalAlignment="Center" Margin="0,0,18,0" Visibility="Collapsed"/>
+                      <Button x:Name="BtnUpgSearch" Style="{StaticResource Ghost}" Content="Search"/>
+                      <Button x:Name="BtnUpgInstall" Style="{StaticResource Primary}" Content="Update all" Margin="10,0,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
+                  </Grid>
+                  <ProgressBar x:Name="UpgProgress" Height="5" Margin="0,14,0,0" Visibility="Collapsed"/>
+                  <StackPanel x:Name="UpgList" Margin="0,6,0,0"/>
+                  <TextBlock x:Name="UpgStatus" Text="Checked automatically as soon as winget is ready." Style="{StaticResource Small}" Margin="0,6,0,0"/>
+                </StackPanel>
+              </Border>
             </StackPanel>
           </ScrollViewer>
           <Grid Grid.Row="1" Margin="56,6,56,10">
@@ -1388,7 +1489,24 @@ if ($SelfTest) {
   "UI:        OK ($($r.Ui.Count) named elements)"
   $apps = @((Get-Content (Join-Path $AppRoot 'apps.json') -Raw -Encoding UTF8 | ConvertFrom-Json) | ForEach-Object { $_ })
   "Apps:      $($apps.Count), logos: $(@(Get-ChildItem $IconDir -Filter *.png -ErrorAction SilentlyContinue).Count)"
-  "winget:    $(Get-FsWingetPath)"
+  $wg = Get-FsWingetPath
+  "winget:    $wg"
+  # the update list is read from winget's text table: check the reader on a known sample first
+  $fmt = '{0,-22}{1,-26}{2,-10}{3,-11}{4}'
+  $sample = @("`r   - `r", ($fmt -f 'Name', 'Id', 'Version', 'Available', 'Source'), ('-' * 74),
+    ($fmt -f 'Mozilla Firefox (x64)', 'Mozilla.Firefox', '120.0', '121.0', 'winget'),
+    ($fmt -f "Some Very Long App N$([char]0x2026)", "Vendor.SomeVeryLongApp$([char]0x2026)", '1.0', '2.0', 'winget'),
+    '2 upgrades available.', '', 'The following packages have an upgrade available, but require explicit targeting for upgrade:')
+  $t = @(ConvertFrom-FsUpgradeTable $sample)
+  $parseOk = $t.Count -eq 2 -and $t[0].Name -eq 'Mozilla Firefox (x64)' -and $t[0].Id -eq 'Mozilla.Firefox' -and $t[0].Available -eq '121.0' -and $t[0].Source -eq 'winget' -and -not $t[0].Truncated -and $t[1].Truncated
+  "Upgrades:  table reader $(if ($parseOk) { 'OK' } else { 'FAILED' })"
+  if ($wg) {
+    try {
+      $u = Get-FsUpgrades $wg $WorkDir
+      "           $(@($u.List).Count) update(s) available (winget exit code $($u.Code))"
+      foreach ($p in $u.List) { "           $($p.Name) | $($p.Id) | $($p.Version) -> $($p.Available) | $($p.Source)$(if ($p.Truncated) { ' | ID cut off' })" }
+    } catch { "           failed: $($_.Exception.Message)" }
+  }
   $bloat = Get-FsBloat $BloatList
   "Debloat:   $($bloat.Count) of $($BloatList.Count) on this PC" + $(if ($bloat.Count) { ': ' + (@($BloatList | Where-Object { $bloat.ContainsKey($_.Key) } | ForEach-Object { $_.Title }) -join ', ') } else { '' })
   "Mode:      admin=$IsAdmin  programdata-copy=$IsInstalledCopy  removable=$IsRemovable"
@@ -1457,12 +1575,19 @@ $script:SysInfo     = $null
 $script:Plan        = $null
 $script:BiosLatest  = $null
 $script:AppsRunning = $false
+$script:UpgRunning  = $false
+$script:UpgScanning = $false
+$script:UpgScanned  = $false
+$script:UpgUi       = @{}
+$script:UpgOrder    = New-Object System.Collections.ArrayList   # IDs in the order of the list
+$script:UpgRun      = @{ Ok = 0; Fail = 0 }
 $script:DrvRunning  = $false
 $script:WuChecks    = @()
 $script:PkgUi       = @{}
 $script:SetUi       = @{}
 $script:Result = @{ AppsOk = (New-Object System.Collections.ArrayList); AppsFail = (New-Object System.Collections.ArrayList)
                     Drivers = (New-Object System.Collections.ArrayList); WuOk = 0; WuFail = 0
+                    UpgOk = (New-Object System.Collections.ArrayList); UpgFail = (New-Object System.Collections.ArrayList)
                     Reverted = (New-Object System.Collections.ArrayList); Reboot = $false
                     Removed = (New-Object System.Collections.ArrayList); RemoveFail = (New-Object System.Collections.ArrayList) }
 $script:DebFound    = $null   # key -> packages found on this PC (from the last scan)
@@ -1488,7 +1613,7 @@ function Start-FsJob([string]$Name, [scriptblock]$Code, $Arg) {
   [void]$Jobs.Add(@{ Name = $Name; PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() })
   Write-FsLog "Start: $Name" -FileOnly
   # anything that changes the PC opens the log, so every step stays visible
-  if ($Name -in 'apps', 'debloat', 'drv-install', 'wu-install', 'settings', 'bios-dl') { Show-Log $true }
+  if ($Name -in 'apps', 'debloat', 'app-upgrade', 'drv-install', 'wu-install', 'settings', 'bios-dl') { Show-Log $true }
 }
 function Test-FsJob([string]$Name) { @($Jobs | Where-Object { $_.Name -eq $Name }).Count -gt 0 }
 
@@ -1713,7 +1838,8 @@ function Update-SelCount {
   $n = @($Cards.Values | Where-Object { $_.Toggle.IsChecked -and $_.Toggle.IsEnabled }).Count
   $ui.SelCount.Text = if ($n -eq 0) { 'Nothing selected' } elseif ($n -eq 1) { '1 app selected' } else { "$n apps selected" }
   $ui.BtnInstall.Content = if ($n -gt 1) { "Install $n apps" } else { 'Install' }
-  $ui.BtnInstall.IsEnabled = ($n -gt 0 -and $script:WingetPath -and $IsAdmin -and -not $script:AppsRunning)
+  # installs and updates never run at the same time: Windows Installer handles one setup at a time
+  $ui.BtnInstall.IsEnabled = ($n -gt 0 -and $script:WingetPath -and $IsAdmin -and -not $script:AppsRunning -and -not $script:UpgRunning)
   $ui.BtnSelectNone.IsEnabled = ($n -gt 0 -and -not $script:AppsRunning)
 }
 
@@ -1794,6 +1920,99 @@ function Set-AppState($m) {
   $c.Toggle.IsChecked = $false
   if ($m.State -in 'ok', 'ok-reboot', 'already') { $c.Toggle.IsEnabled = $false } else { $c.Toggle.IsEnabled = $true }
   $ui.AppProgress.Value += 1
+}
+
+# ---------------------------------------------------------------- app updates (winget upgrade)
+function Update-UpgButtons {
+  $open = @($script:UpgUi.Values | Where-Object { $_.Check.IsEnabled })
+  $n = @($open | Where-Object { $_.Check.IsChecked }).Count
+  $ui.BtnUpgInstall.Content = if ($n -eq 0) { 'Update' } elseif ($n -eq $open.Count) { $(if ($n -eq 1) { 'Update' } else { "Update all $n" }) } else { "Update $n selected" }
+  $ui.BtnUpgInstall.IsEnabled = ($n -gt 0 -and $script:WingetPath -and $IsAdmin -and -not $script:AppsRunning -and -not $script:UpgRunning)
+  $ui.BtnUpgSearch.IsEnabled = ($script:WingetPath -and -not $script:UpgScanning -and -not $script:UpgRunning)
+  $ui.BtnUpgPick.Visibility = $(if ($open.Count -gt 1) { 'Visible' } else { 'Collapsed' })
+  $ui.BtnUpgPick.Content = if ($n -eq $open.Count) { 'Select none' } else { 'Select all' }
+  $ui.BtnUpgPick.IsEnabled = -not $script:UpgRunning
+}
+
+function Start-FsUpgradeScan {
+  if (-not $script:WingetPath -or $script:UpgScanning -or $script:UpgRunning) { return }
+  $script:UpgScanning = $true; $script:UpgScanned = $true
+  $ui.UpgList.Children.Clear(); $script:UpgUi = @{}; $script:UpgOrder.Clear()
+  $ui.BtnUpgInstall.Visibility = 'Collapsed'
+  $ui.UpgStatus.Text = 'Searching... winget checks every installed app, this can take a minute.'
+  $ui.UpgStatus.Foreground = Br $C_MUTED
+  Update-UpgButtons
+  Start-FsJob 'upg-scan' $JobUpgradeScan $script:WingetPath
+}
+
+function Show-UpgResult($m) {
+  $script:UpgScanning = $false
+  $ui.UpgList.Children.Clear(); $script:UpgUi = @{}; $script:UpgOrder.Clear()
+  $ui.BtnUpgSearch.Content = 'Search again'
+  $list = @($m.Data)
+  if ($m.Error) {
+    $ui.UpgStatus.Text = $m.Error; $ui.UpgStatus.Foreground = Br $C_BAD
+    Write-FsLog $m.Error
+  } elseif ($list.Count -eq 0) {
+    $ui.UpgStatus.Text = 'All apps winget knows about are up to date.'; $ui.UpgStatus.Foreground = Br $C_OK
+    Write-FsLog "App updates: none found. winget says: $($m.Text) (exit code $($m.Code))"
+  } else {
+    $i = 0
+    foreach ($u in $list) {
+      $i++
+      $sp = New-Object Windows.Controls.StackPanel
+      $hd = New-Object Windows.Controls.WrapPanel
+      [void]$hd.Children.Add((New-Text $u.Name 14 '#FFFFFF' -Bold))
+      if ($u.Truncated) { [void]$hd.Children.Add((New-Tag 'Update it in winget' $C_WARN)) }
+      [void]$sp.Children.Add($hd)
+      $src = if ($u.Source -eq 'msstore') { 'Microsoft Store' } elseif ($u.Source) { $u.Source } else { 'winget' }
+      $meta = New-Text "$($u.Version) to $($u.Available)   /   $src   /   $($u.Id)" 11.5 $C_FAINT -Wrap; $meta.Margin = Th 0 3 0 0
+      [void]$sp.Children.Add($meta)
+      $st = New-Text '' 12 '#DCD3FF' -Wrap; $st.Margin = Th 0 4 0 0; $st.Visibility = 'Collapsed'
+      [void]$sp.Children.Add($st)
+      $cb = New-Object Windows.Controls.CheckBox
+      $cb.Style = $window.FindResource('Switch'); $cb.Content = $sp
+      # winget shortens very long IDs in its table; such a package can't be addressed exactly, so it is left out
+      $cb.IsChecked = -not $u.Truncated; $cb.IsEnabled = -not $u.Truncated
+      if ($u.Truncated) { $cb.ToolTip = "winget shortened the package ID in its list, so Baze can't select it exactly.`nUpdate it in a terminal with: winget upgrade --name `"$($u.Name)`"" }
+      $cb.Add_Checked({ Update-UpgButtons }); $cb.Add_Unchecked({ Update-UpgButtons })
+      $row = New-Object Windows.Controls.Grid; $row.Margin = Th 0 10 0 10
+      [void]$row.Children.Add($cb)
+      [void]$ui.UpgList.Children.Add($row)
+      if ($i -lt $list.Count) { [void]$ui.UpgList.Children.Add((New-Hair)) }
+      $script:UpgUi[$u.Id] = @{ Check = $cb; Status = $st; Pkg = $u; Done = $false }
+      [void]$script:UpgOrder.Add($u.Id)
+    }
+    $ui.UpgStatus.Text = $(if ($list.Count -eq 1) { '1 update available.' } else { "$($list.Count) updates available." })
+    if (-not $IsAdmin) { $ui.UpgStatus.Text += ' Updating needs administrator rights.' }
+    $ui.UpgStatus.Foreground = Br $C_MUTED
+    $ui.BtnUpgInstall.Visibility = 'Visible'
+    Write-FsLog "App updates: $($list.Count) available."
+    foreach ($u in $list) { Write-FsLog "   $($u.Name) ($($u.Id)): $($u.Version) to $($u.Available)" -FileOnly }
+  }
+  Update-UpgButtons
+}
+
+function Set-UpgState($m) {
+  $u = $script:UpgUi[$m.Id]
+  if (-not $u) { return }
+  $name = $u.Pkg.Name
+  $u.Status.Visibility = 'Visible'
+  switch ($m.State) {
+    'running'   { $u.Status.Text = 'Updating...'; $u.Status.Foreground = Br '#DCD3FF'; return }
+    'ok'        { $u.Status.Text = "Updated to $($u.Pkg.Available)"; $u.Status.Foreground = Br $C_OK; [void]$script:Result.UpgOk.Add($name) }
+    'ok-reboot' { $u.Status.Text = "Updated to $($u.Pkg.Available), restart needed"; $u.Status.Foreground = Br $C_OK; [void]$script:Result.UpgOk.Add($name); $script:Result.Reboot = $true }
+    'current'   { $u.Status.Text = 'Already up to date'; $u.Status.Foreground = Br $C_OK }
+    'notfound'  { $u.Status.Text = 'Not found in winget'; $u.Status.Foreground = Br $C_BAD; [void]$script:Result.UpgFail.Add($name) }
+    default     { $u.Status.Text = "Failed ($($m.Code))"; $u.Status.Foreground = Br $C_BAD; [void]$script:Result.UpgFail.Add($name) }
+  }
+  if ($m.State -in 'ok', 'ok-reboot', 'current') { $script:UpgRun.Ok++ } else { $script:UpgRun.Fail++ }
+  Write-FsLog "   Result for $($name): $($u.Status.Text) (exit code $($m.Code))"
+  if ($m.State -notin 'ok', 'ok-reboot', 'current') { Write-FsLog "   Full winget output: $($m.Log)" }
+  $u.Done = $m.State -in 'ok', 'ok-reboot', 'current'
+  $u.Check.IsChecked = $false
+  $u.Check.IsEnabled = -not $u.Done
+  $ui.UpgProgress.Value += 1
 }
 
 # ---------------------------------------------------------------- Windows settings (list)
@@ -2089,6 +2308,8 @@ function Update-FinishSummary {
   if ($r.AppsFail.Count) { & $add 'bad' 'Apps' "$($r.AppsOk.Count) installed, $($r.AppsFail.Count) failed" ('Failed: ' + ($r.AppsFail -join ', ') + $(if ($r.AppsOk.Count) { '.  Installed: ' + ($r.AppsOk -join ', ') } else { '' })) }
   elseif ($r.AppsOk.Count) { & $add 'ok' 'Apps' "$($r.AppsOk.Count) installed" ($r.AppsOk -join ', ') }
   else { & $add 'idle' 'Apps' 'None installed' '' }
+  if ($r.UpgFail.Count) { & $add 'bad' 'App updates' "$($r.UpgOk.Count) updated, $($r.UpgFail.Count) failed" ('Failed: ' + ($r.UpgFail -join ', ') + $(if ($r.UpgOk.Count) { '.  Updated: ' + ($r.UpgOk -join ', ') } else { '' })) }
+  elseif ($r.UpgOk.Count) { & $add 'ok' 'App updates' "$($r.UpgOk.Count) updated" ($r.UpgOk -join ', ') }
 
   if ($r.RemoveFail.Count) { & $add 'warn' 'Debloat' "$($r.Removed.Count) removed, $($r.RemoveFail.Count) not completely" ('Not completely removed: ' + ($r.RemoveFail -join ', ') + $(if ($r.Removed.Count) { '.  Removed: ' + ($r.Removed -join ', ') } else { '' })) }
   elseif ($r.Removed.Count) { & $add 'ok' 'Debloat' "$($r.Removed.Count) removed" ($r.Removed -join ', ') }
@@ -2162,6 +2383,8 @@ pre{white-space:pre-wrap;font-family:"Cascadia Mono",Consolas,monospace;font-siz
   $remTxt = if ($r.Removed.Count) { $r.Removed -join ', ' } else { '-' }
   [void]$sb.Append("<tr><th>Preinstalled apps removed</th><td>$(ConvertTo-Html $remTxt)</td></tr>")
   if ($r.RemoveFail.Count) { [void]$sb.Append("<tr><th>Not completely removed</th><td class='warn'>$(ConvertTo-Html ($r.RemoveFail -join ', '))</td></tr>") }
+  if ($r.UpgOk.Count) { [void]$sb.Append("<tr><th>Apps updated</th><td class='ok'>$(ConvertTo-Html ($r.UpgOk -join ', '))</td></tr>") }
+  if ($r.UpgFail.Count) { [void]$sb.Append("<tr><th>App updates failed</th><td class='bad'>$(ConvertTo-Html ($r.UpgFail -join ', '))</td></tr>") }
   [void]$sb.Append("<tr><th>Settings changed</th><td>$(ConvertTo-Html $setTxt)</td></tr>")
   [void]$sb.Append('</table></div>')
   $log = ''
@@ -2209,7 +2432,7 @@ function Show-UpdateBanner([string]$Title, [string]$Text, [int]$Glyph, [bool]$Cl
 
 function Install-FsUpdate($m) {
   # never swap files while something is changing the PC
-  if ((Test-FsJob 'apps') -or (Test-FsJob 'debloat') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings') -or (Test-FsJob 'bios-dl')) {
+  if ((Test-FsJob 'apps') -or (Test-FsJob 'debloat') -or (Test-FsJob 'app-upgrade') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings') -or (Test-FsJob 'bios-dl')) {
     Write-FsLog "Update to $($m.Latest) is downloaded but not applied, because an install is running. It is used the next time Baze starts."
     Show-UpdateBanner "B$([char]0x039B)ZE $($m.Latest) is ready" 'It is installed the next time you start Baze, because an install is running right now.' 0xE896 $true
     return
@@ -2299,12 +2522,14 @@ function Invoke-FsMessage($m) {
           }
         }
         Write-FsLog "winget found: $($m.Path)"
+        if (-not $script:UpgScanned) { Start-FsUpgradeScan }
       } else {
         $ui.AppsSub.Text = "winget (App Installer) isn't ready yet. Windows often sets it up a few minutes after the first sign-in. Open this page again in a moment."
         $ui.AppsSub.Foreground = Br $C_WARN
         Write-FsLog "winget not available $($m.Text)"
       }
       Update-SelCount
+      Update-UpgButtons
     }
     'wu-status' { $ui.WuStatus.Text = $m.Text; $ui.WuStatus.Foreground = Br $C_MUTED; Write-FsLog "Windows Update: $($m.Text)" }
     'wu-result' { Show-WuResult $m }
@@ -2331,6 +2556,20 @@ function Invoke-FsMessage($m) {
       $ui.SelCount.Text = "Done: $($script:Result.AppsOk.Count) installed, $($script:Result.AppsFail.Count) failed"
       foreach ($c in $Cards.Values) { if ($c.Status.Foreground.ToString() -ne (Br $C_OK).ToString()) { $c.Toggle.IsEnabled = $true } }
       $ui.BtnInstall.IsEnabled = $false
+      Update-UpgButtons
+    }
+    'upg-result' { Show-UpgResult $m }
+    'upg'       { Set-UpgState $m }
+    'upg-done'  {
+      $script:UpgRunning = $false
+      $ui.UpgProgress.Visibility = 'Collapsed'
+      foreach ($u in $script:UpgUi.Values) { if (-not $u.Done -and -not $u.Pkg.Truncated) { $u.Check.IsEnabled = $true } }
+      $ok = $script:UpgRun.Ok; $fail = $script:UpgRun.Fail
+      $ui.UpgStatus.Text = "Done: $ok updated, $fail failed." + $(if ($fail) { ' Details are in the log.' } else { '' })
+      $ui.UpgStatus.Foreground = Br $(if ($fail) { $C_WARN } else { $C_OK })
+      Write-FsLog "App updates: $ok updated, $fail failed."
+      Update-UpgButtons
+      Update-SelCount
     }
     'deb-scan'  {
       if ($m.Error) { Write-FsLog "Looking for preinstalled apps failed: $($m.Error)" }
@@ -2451,6 +2690,33 @@ $ui.BtnInstall.Add_Click({
   $ui.BtnSelectNone.IsEnabled = $false
   $ui.SelCount.Text = "Installing $($sel.Count) app(s)..."
   Start-FsJob 'apps' $JobApps @{ Winget = $script:WingetPath; Apps = $sel }
+  Update-UpgButtons
+})
+
+$ui.BtnUpgSearch.Add_Click({ Start-FsUpgradeScan })
+$ui.BtnUpgPick.Add_Click({
+  $open = @($script:UpgUi.Values | Where-Object { $_.Check.IsEnabled })
+  $all = @($open | Where-Object { $_.Check.IsChecked }).Count -eq $open.Count
+  foreach ($u in $open) { $u.Check.IsChecked = -not $all }
+})
+$ui.BtnUpgInstall.Add_Click({
+  # keep the order of the list, so winget itself is updated last
+  $sel = @(foreach ($id in $script:UpgOrder) {
+    $u = $script:UpgUi[$id]
+    if ($u -and $u.Check.IsChecked -and $u.Check.IsEnabled) {
+      @{ Id = $u.Pkg.Id; Name = $u.Pkg.Name; Version = $u.Pkg.Version; Available = $u.Pkg.Available; Source = $u.Pkg.Source } } })
+  if ($sel.Count -eq 0) { return }
+  $script:UpgRunning = $true
+  $script:UpgRun = @{ Ok = 0; Fail = 0 }
+  foreach ($u in $script:UpgUi.Values) { $u.Check.IsEnabled = $false }
+  foreach ($s in $sel) { $st = $script:UpgUi[$s.Id].Status; $st.Visibility = 'Visible'; $st.Text = 'Waiting...'; $st.Foreground = Br $C_FAINT }
+  $ui.UpgProgress.Maximum = $sel.Count
+  $ui.UpgProgress.Value = 0
+  $ui.UpgProgress.Visibility = 'Visible'
+  $ui.UpgStatus.Text = "Updating $($sel.Count) app(s)..."; $ui.UpgStatus.Foreground = Br $C_MUTED
+  Update-UpgButtons
+  Update-SelCount
+  Start-FsJob 'app-upgrade' $JobUpgrade @{ Winget = $script:WingetPath; Pkgs = $sel }
 })
 
 $ui.BtnDebNone.Add_Click({ foreach ($u in $script:DebUi.Values) { if ($u.Check.IsEnabled) { $u.Check.IsChecked = $false } } })
@@ -2501,7 +2767,7 @@ $ui.BtnLogToggle.Add_Click({ Show-Log ($ui.LogDrawer.Visibility -ne 'Visible') }
 $script:ForceClose = $false
 $window.Add_Closing({
   param($s, $e)
-  if (-not $script:ForceClose -and ((Test-FsJob 'apps') -or (Test-FsJob 'debloat') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings'))) {
+  if (-not $script:ForceClose -and ((Test-FsJob 'apps') -or (Test-FsJob 'debloat') -or (Test-FsJob 'app-upgrade') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings'))) {
     $r = [Windows.MessageBox]::Show('Installs are still running. Close anyway?', 'Baze', 'YesNo', 'Warning')
     if ($r -ne 'Yes') { $e.Cancel = $true }
   }
@@ -2648,6 +2914,7 @@ Write-FsLog "Log file: $LogFile"
 Build-AppCards
 Build-Settings
 Update-SelCount
+Update-UpgButtons
 # placeholder rows with the final labels, so the overview keeps its height while the hardware is read
 $ix = 0; $labels = 'Motherboard', 'BIOS', 'Processor', 'Graphics', 'Memory', 'Windows'
 foreach ($l in $labels) { $ix++; Add-SpecRow $l ([string][char]0x2014) $null ($ix -eq $labels.Count) }
@@ -2662,10 +2929,12 @@ if ($Snapshot) {
   $snap.Interval = [TimeSpan]::FromSeconds(50)
   $snap.Add_Tick({
     $snap.Stop()
-    foreach ($pg in @(@('NavOverview', 'page1'), @('NavDrivers', 'page2'), @('NavApps', 'page3'), @('NavApps', 'page3-log'), @('NavDebloat', 'page4'), @('NavSettings', 'page5'), @('NavFinish', 'page6'))) {
+    foreach ($pg in @(@('NavOverview', 'page1'), @('NavDrivers', 'page2'), @('NavApps', 'page3'), @('NavApps', 'page3-log'), @('NavApps', 'page3-updates'), @('NavDebloat', 'page4'), @('NavSettings', 'page5'), @('NavFinish', 'page6'))) {
       $ui[$pg[0]].IsChecked = $true
       Show-Log ($pg[1] -eq 'page3-log')
       $window.Dispatcher.Invoke([action] {}, [Windows.Threading.DispatcherPriority]::Background)
+      $window.UpdateLayout()
+      if ($pg[1] -eq 'page3-updates') { $ui.AppsScroll.ScrollToEnd() } else { $ui.AppsScroll.ScrollToTop() }   # the updates sit below the app grid
       $window.UpdateLayout()
       $root = $ui.Frame
       $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap([int]$root.ActualWidth, [int]$root.ActualHeight, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
