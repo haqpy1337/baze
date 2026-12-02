@@ -7,8 +7,8 @@
 *Written BΛZE, said and typed "Baze": file names, folders and the repository use the plain spelling.*
 
 Sets up a freshly installed Windows PC: reads the hardware, walks you through the drivers,
-installs apps with one click, applies a few sensible Windows settings and removes itself when
-you're done. Every step is shown in the activity bar and written to a log.
+installs apps with one click, removes preinstalled bloat you pick, applies a few sensible Windows
+settings and removes itself when you're done. Every step is shown in the activity bar and written to a log.
 
 ## Download
 
@@ -44,9 +44,16 @@ Get-FileHash .\Baze-1.3.zip -Algorithm SHA256
    SHA-256 hash, unpacked and the ASUS installer is started. Other brands get a link to the driver page.
    Extra drivers can be searched for via Windows Update.
 3. **Apps** - pick apps by logo; apps that are already installed are detected.
-4. **Windows settings** - each one optional, showing the exact registry value it changes.
+4. **Debloat** - removes preinstalled apps you don't need, one by one: sponsored games such as
+   Candy Crush, promo apps, Microsoft extras and the Xbox apps. Only apps found on this PC are listed,
+   each with what it is, what stops working without it and the exact package name. Only sponsored
+   games and apps Microsoft discontinued are preselected; anything with a downside is marked.
+   Apps are removed for every user and from the Windows image (so new accounts don't get them),
+   and can be reinstalled from the Microsoft Store. The Store, winget, Edge, Calculator, Photos,
+   Notepad, Paint, Snipping Tool, Terminal, Media Player and the Xbox sign-in for games are never offered.
+5. **Windows settings** - each one optional, showing the exact registry value it changes.
    Each switch shows the current state; switching one off restores the Windows default.
-5. **Finish** - summary, HTML report on the desktop, self-removal and an optional restart.
+6. **Finish** - summary, HTML report on the desktop, self-removal and an optional restart.
 
 ## Usage
 
@@ -58,7 +65,7 @@ Windows install stick (see the notes inside the XML file if Rufus already create
 ## Development
 
 ```powershell
-powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -SelfTest            # detection + driver plan, no window
+powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -SelfTest            # detection, driver plan and preinstalled apps, no window
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -NoElevate           # window without admin rights
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -NoUpdate            # don't look for a newer release
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -Snapshot .\shots    # render every page off-screen as PNG
