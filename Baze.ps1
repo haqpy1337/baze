@@ -440,6 +440,30 @@ $FsLib = {
     if ($null -ne $code -and -not $silent) { return @{ Ok = $true; Text = "Installer finished (exit code $code)" } }
     @{ Ok = $false; Text = "$why. Restart the PC and try again, or install it from the folder in the log." }
   }
+
+  # ---------- debloat: preinstalled Store apps (Appx packages)
+  function Test-FsMatch([string]$Name, $Match) {
+    foreach ($m in @($Match)) { if ($Name -like $m) { return $true } }
+    $false
+  }
+  function Get-FsAppx {
+    # every user's packages with admin rights, otherwise only this user's; never frameworks or system parts
+    $all = try { @(Get-AppxPackage -AllUsers -ErrorAction Stop) } catch { @(Get-AppxPackage -ErrorAction SilentlyContinue) }
+    @($all | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and "$($_.SignatureKind)" -ne 'System' })
+  }
+  function Get-FsBloat($List) {
+    # which entries of the debloat list are on this PC: installed packages, and packages in the
+    # Windows image that new user accounts get (provisioned; reading those needs admin rights)
+    $pk = Get-FsAppx
+    $prov = try { @(Get-AppxProvisionedPackage -Online -ErrorAction Stop) } catch { @() }
+    $found = @{}
+    foreach ($b in @($List)) {
+      $names = @($pk | Where-Object { Test-FsMatch $_.Name $b.Match } | ForEach-Object { "$($_.Name)" } | Select-Object -Unique)
+      $pn    = @($prov | Where-Object { Test-FsMatch $_.DisplayName $b.Match } | ForEach-Object { "$($_.DisplayName)" } | Select-Object -Unique)
+      if ($names.Count -or $pn.Count) { $found[$b.Key] = @{ Packages = $names; Prov = $pn } }
+    }
+    $found
+  }
 }
 
 # ================================================================= background jobs
@@ -595,6 +619,53 @@ $JobApps = {
   $Q.Enqueue(@{ T = 'apps-done' })
 }
 
+$JobBloatScan = {
+  try {
+    Send-Log 'Looking for preinstalled apps...'
+    $found = Get-FsBloat $Arg
+    $Q.Enqueue(@{ T = 'deb-scan'; Found = $found })
+    Send-Log "Preinstalled apps: $($found.Count) of the $(@($Arg).Count) on the debloat list are on this PC."
+  } catch { $Q.Enqueue(@{ T = 'deb-scan'; Found = @{}; Error = $_.Exception.Message }) }
+}
+
+$JobDebloat = {
+  # removes each selected entry: the installed package for every user, then the copy in the Windows
+  # image so new user accounts don't get it. Everything can be reinstalled from the Microsoft Store.
+  $n = 0; $total = @($Arg.Items).Count
+  foreach ($it in $Arg.Items) {
+    $n++
+    Send-Log "Removing $($it.Title) ($n of $total)..."
+    $Q.Enqueue(@{ T = 'deb-item'; Key = $it.Key; State = 'running' })
+    $ok = $true; $did = 0
+    foreach ($p in @(Get-FsAppx | Where-Object { Test-FsMatch $_.Name $it.Match } | Sort-Object PackageFullName -Unique)) {
+      try {
+        Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction Stop
+        Send-Log "   Removed for all users: $($p.PackageFullName)"; $did++
+      } catch {
+        $err = $_.Exception.Message
+        try {
+          Remove-AppxPackage -Package $p.PackageFullName -ErrorAction Stop
+          Send-Log "   Removed for this user only: $($p.PackageFullName) (for all users it failed: $err)"; $did++
+        } catch { $ok = $false; Send-Log "   Could not remove $($p.PackageFullName): $($_.Exception.Message)" }
+      }
+    }
+    $prov = try { @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object { Test-FsMatch $_.DisplayName $it.Match }) } catch { @() }
+    foreach ($pp in $prov) {
+      try {
+        Remove-AppxProvisionedPackage -Online -PackageName $pp.PackageName -ErrorAction Stop | Out-Null
+        Send-Log "   Removed from the Windows image (new user accounts won't get it): $($pp.PackageName)"; $did++
+      } catch { $ok = $false; Send-Log "   Could not remove $($pp.PackageName) from the Windows image: $($_.Exception.Message)" }
+    }
+    if ($did -eq 0 -and $ok) { Send-Log '   Nothing left to remove, it is already gone.' }
+    # check the result instead of trusting the commands
+    $left = @(Get-FsAppx | Where-Object { Test-FsMatch $_.Name $it.Match })
+    if ($left.Count) { $ok = $false; Send-Log "   Still installed: $(($left | ForEach-Object { $_.Name } | Select-Object -Unique) -join ', ')" }
+    $Q.Enqueue(@{ T = 'deb-item'; Key = $it.Key; Title = $it.Title; State = $(if ($ok) { 'ok' } else { 'fail' }) })
+  }
+  Send-Log 'All selected apps processed.'
+  $Q.Enqueue(@{ T = 'deb-done' })
+}
+
 $JobSettings = {
   # each setting carries its own Mode: 'apply' (write new values, back up the old ones)
   # or 'revert' (write the backed-up values, or the Windows default)
@@ -683,6 +754,95 @@ $JobUpdate = {
     $Q.Enqueue(@{ T = 'update'; State = 'failed'; Text = $_.Exception.Message })
   }
 }
+
+# ================================================================= debloat list
+# Preinstalled apps Baze offers to remove. Match = Appx package names (wildcards allowed).
+# Default = preselected: only apps nobody misses (sponsored games, apps Microsoft discontinued).
+# Caution = shown as a warning tag; the Effect text says what stops working.
+# Never listed on purpose: Microsoft Store, App Installer (winget), Edge, Calculator, Photos, Camera,
+# Notepad, Paint, Snipping Tool, Terminal, Media Player, and the Xbox sign-in parts games need.
+$BloatGroups = @('Sponsored', 'Microsoft extras', 'Xbox')
+$BloatList = @(
+  @{ Key = 'king'; Group = 'Sponsored'; Title = 'Candy Crush and other King games'; Default = $true; Match = @('king.com.*')
+     Desc = 'Candy Crush Saga, Candy Crush Soda Saga, Bubble Witch and similar games that Windows installs as advertising.'
+     Effect = 'Only the game is removed. Progress tied to a King account stays online.' }
+  @{ Key = 'games'; Group = 'Sponsored'; Title = 'Other sponsored games'; Default = $true
+     Match = @('*.Asphalt8Airborne', '*.AsphaltLegends*', '*.MarchofEmpires', '*.HiddenCityMysteryofShadows', '*.FarmVille2CountryEscape',
+               '*.DisneyMagicKingdoms', '*.CaesarsSlotsFreeCasino', '*.RoyalRevolt2', '*.BubbleWitch3Saga', '*.Disney*Getaway*')
+     Desc = 'Games such as Asphalt, March of Empires or FarmVille that some Windows versions bring along as advertising.'
+     Effect = 'Only these games are removed.' }
+  @{ Key = 'tiktok'; Group = 'Sponsored'; Title = 'TikTok'; Match = @('BytedancePte.Ltd.TikTok')
+     Desc = 'The TikTok app, preinstalled as a promotion.'; Effect = 'TikTok still works in the browser.' }
+  @{ Key = 'meta'; Group = 'Sponsored'; Title = 'Facebook, Instagram and Messenger'; Match = @('Facebook.Facebook', 'Facebook.Instagram*', 'FACEBOOK.317180B0BB486')
+     Desc = 'The Meta apps, preinstalled as a promotion.'; Effect = 'Your accounts are not touched and still work in the browser.' }
+  @{ Key = 'netflix'; Group = 'Sponsored'; Title = 'Netflix'; Match = @('4DF9E0F8.Netflix')
+     Desc = 'The Netflix app.'; Effect = 'Downloaded episodes in the app are deleted. Netflix still works in the browser.' }
+  @{ Key = 'prime'; Group = 'Sponsored'; Title = 'Prime Video'; Match = @('AmazonVideo.PrimeVideo')
+     Desc = 'The Amazon Prime Video app.'; Effect = 'Downloaded videos in the app are deleted. Prime Video still works in the browser.' }
+  @{ Key = 'disney'; Group = 'Sponsored'; Title = 'Disney+'; Match = @('Disney.37853FC22B2CE')
+     Desc = 'The Disney+ app.'; Effect = 'Downloaded videos in the app are deleted. Disney+ still works in the browser.' }
+  @{ Key = 'linkedin'; Group = 'Sponsored'; Title = 'LinkedIn'; Match = @('7EE7776C.LinkedInforWindows')
+     Desc = 'The LinkedIn app.'; Effect = 'Your account is not touched and still works in the browser.' }
+
+  @{ Key = 'cortana'; Group = 'Microsoft extras'; Title = 'Cortana'; Default = $true; Match = @('Microsoft.549981C3F5F10')
+     Desc = 'The old voice assistant. Microsoft has discontinued it.'; Effect = 'Windows search is not affected.' }
+  @{ Key = 'skype'; Group = 'Microsoft extras'; Title = 'Skype'; Default = $true; Match = @('Microsoft.SkypeApp')
+     Desc = 'Microsoft shut Skype down in May 2025.'; Effect = 'Nothing else depends on it.' }
+  @{ Key = 'mixedreality'; Group = 'Microsoft extras'; Title = 'Mixed Reality Portal'; Default = $true; Match = @('Microsoft.MixedReality.Portal')
+     Desc = 'Only for Windows Mixed Reality headsets, which Microsoft has discontinued.'; Effect = 'Other VR headsets (Meta Quest, SteamVR) are not affected.' }
+  @{ Key = 'officehub'; Group = 'Microsoft extras'; Title = 'Microsoft 365 (Office) app'; Match = @('Microsoft.MicrosoftOfficeHub')
+     Desc = 'A launcher that links to Office on the web and advertises a Microsoft 365 subscription.'
+     Effect = 'Word, Excel and other Office programs you install yourself are not affected.' }
+  @{ Key = 'copilot'; Group = 'Microsoft extras'; Title = 'Copilot'; Match = @('Microsoft.Copilot')
+     Desc = 'The Copilot AI chat app.'; Effect = 'Copilot in Edge and on the web keeps working. A Copilot key on the keyboard may stop doing anything.' }
+  @{ Key = 'news'; Group = 'Microsoft extras'; Title = 'News'; Match = @('Microsoft.BingNews')
+     Desc = 'The Microsoft Start / MSN news app.'; Effect = 'The news in the Widgets panel is a separate part of Windows and stays.' }
+  @{ Key = 'weather'; Group = 'Microsoft extras'; Title = 'Weather'; Match = @('Microsoft.BingWeather')
+     Desc = 'The MSN Weather app.'; Effect = 'The weather on the taskbar comes from Widgets and stays.' }
+  @{ Key = 'tips'; Group = 'Microsoft extras'; Title = 'Tips'; Match = @('Microsoft.Getstarted')
+     Desc = 'Introductions to Windows features.'; Effect = 'Some "learn more" links in Windows then lead nowhere.' }
+  @{ Key = 'gethelp'; Group = 'Microsoft extras'; Title = 'Get Help'; Match = @('Microsoft.GetHelp')
+     Desc = 'Microsoft support chat and help articles.'; Effect = 'Some Windows troubleshooters open this app and stop working without it.'
+     Caution = 'Used by troubleshooters' }
+  @{ Key = 'feedback'; Group = 'Microsoft extras'; Title = 'Feedback Hub'; Match = @('Microsoft.WindowsFeedbackHub')
+     Desc = 'Sends feedback and bug reports to Microsoft.'; Effect = 'Nothing else depends on it.' }
+  @{ Key = 'solitaire'; Group = 'Microsoft extras'; Title = 'Solitaire Collection'; Match = @('Microsoft.MicrosoftSolitaireCollection')
+     Desc = 'Card games with ads, unless you pay for them.'; Effect = 'Statistics saved only on this PC are lost.' }
+  @{ Key = 'clipchamp'; Group = 'Microsoft extras'; Title = 'Clipchamp'; Match = @('Clipchamp.Clipchamp')
+     Desc = "Microsoft's video editor."; Effect = 'Projects saved in your Clipchamp account stay online.' }
+  @{ Key = 'mail'; Group = 'Microsoft extras'; Title = 'Mail and Calendar'; Match = @('microsoft.windowscommunicationsapps')
+     Desc = 'The old Mail and Calendar apps. Microsoft ended support at the end of 2024 and points to the new Outlook.'
+     Effect = 'Mail in online accounts (Outlook.com, Gmail) stays on the server.' }
+  @{ Key = 'outlook'; Group = 'Microsoft extras'; Title = 'Outlook (new)'; Match = @('Microsoft.OutlookForWindows')
+     Desc = 'The new Outlook app for mail and calendar.'; Effect = 'Mail in online accounts stays on the server. Classic Outlook from Office is not affected.' }
+  @{ Key = 'phonelink'; Group = 'Microsoft extras'; Title = 'Phone Link'; Match = @('Microsoft.YourPhone')
+     Desc = 'Shows texts, calls and photos from an Android phone or iPhone on the PC.'; Effect = 'Your phone no longer shows up on this PC. The phone itself is not affected.' }
+  @{ Key = 'maps'; Group = 'Microsoft extras'; Title = 'Maps'; Match = @('Microsoft.WindowsMaps')
+     Desc = 'Offline maps and directions. Microsoft is phasing it out.'; Effect = 'Downloaded offline maps are deleted.' }
+  @{ Key = 'movies'; Group = 'Microsoft extras'; Title = 'Movies & TV'; Match = @('Microsoft.ZuneVideo')
+     Desc = 'The old video player and film store.'; Effect = 'Videos then open in Media Player, which stays. Films bought there stay in your Microsoft account.' }
+  @{ Key = 'viewer3d'; Group = 'Microsoft extras'; Title = '3D Viewer'; Match = @('Microsoft.Microsoft3DViewer')
+     Desc = 'Opens 3D model files.'; Effect = '3D files no longer open with a double-click.' }
+  @{ Key = 'todo'; Group = 'Microsoft extras'; Title = 'Microsoft To Do'; Match = @('Microsoft.Todos')
+     Desc = 'To-do lists, synced with your Microsoft account.'; Effect = 'Your lists stay in your Microsoft account.' }
+  @{ Key = 'automate'; Group = 'Microsoft extras'; Title = 'Power Automate'; Match = @('Microsoft.PowerAutomateDesktop')
+     Desc = 'Records and runs automated tasks.'; Effect = 'Flows you built in it stop running.' }
+  @{ Key = 'devhome'; Group = 'Microsoft extras'; Title = 'Dev Home'; Match = @('Microsoft.Windows.DevHome')
+     Desc = 'A dashboard for developers. Microsoft has discontinued it.'; Effect = 'Nothing else depends on it.' }
+  @{ Key = 'family'; Group = 'Microsoft extras'; Title = 'Microsoft Family'; Match = @('MicrosoftCorporationII.MicrosoftFamily')
+     Desc = 'Parental controls for child accounts.'; Effect = 'Family rules set online stay, but this PC no longer shows the app.'
+     Caution = 'Keep it for child accounts' }
+
+  @{ Key = 'xboxapp'; Group = 'Xbox'; Title = 'Xbox app'; Match = @('Microsoft.GamingApp')
+     Desc = 'Installs and updates PC Game Pass and Xbox store games.'; Effect = 'Game Pass games can no longer be installed or updated until you reinstall it.'
+     Caution = 'Needed for Game Pass' }
+  @{ Key = 'xboxold'; Group = 'Xbox'; Title = 'Xbox Console Companion'; Match = @('Microsoft.XboxApp')
+     Desc = 'The old Xbox app from Windows 10, replaced by the new Xbox app.'; Effect = 'Nothing else depends on it.' }
+  @{ Key = 'gamebar'; Group = 'Xbox'; Title = 'Xbox Game Bar'; Match = @('Microsoft.XboxGamingOverlay')
+     Desc = 'The overlay that opens with Win+G: game clips, screenshots, performance and party chat.'
+     Effect = 'Win+G, game recording and its screenshots stop working. Game Mode and Xbox sign-in in games are not affected.'
+     Caution = 'Win+G stops working' }
+)
 
 # ================================================================= user interface
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
@@ -980,14 +1140,16 @@ $Xaml = @'
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
           <RadioButton x:Name="NavOverview" GroupName="nav" Style="{StaticResource Step}" Tag="1" IsChecked="True" Content="Overview"/>
-          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <Rectangle Width="14" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
           <RadioButton x:Name="NavDrivers" GroupName="nav" Style="{StaticResource Step}" Tag="2" Content="Drivers"/>
-          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <Rectangle Width="14" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
           <RadioButton x:Name="NavApps" GroupName="nav" Style="{StaticResource Step}" Tag="3" Content="Apps"/>
-          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
-          <RadioButton x:Name="NavSettings" GroupName="nav" Style="{StaticResource Step}" Tag="4" Content="Settings"/>
-          <Rectangle Width="22" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
-          <RadioButton x:Name="NavFinish" GroupName="nav" Style="{StaticResource Step}" Tag="5" Content="Finish"/>
+          <Rectangle Width="14" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <RadioButton x:Name="NavDebloat" GroupName="nav" Style="{StaticResource Step}" Tag="4" Content="Debloat"/>
+          <Rectangle Width="14" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <RadioButton x:Name="NavSettings" GroupName="nav" Style="{StaticResource Step}" Tag="5" Content="Settings"/>
+          <Rectangle Width="14" Height="1" Fill="#40FFFFFF" VerticalAlignment="Center" Margin="2,0"/>
+          <RadioButton x:Name="NavFinish" GroupName="nav" Style="{StaticResource Step}" Tag="6" Content="Finish"/>
         </StackPanel>
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
           <Button x:Name="BtnMin" Style="{StaticResource WinBtn}" Content="&#xE921;" ToolTip="Minimise"/>
@@ -1097,7 +1259,32 @@ $Xaml = @'
           </Grid>
         </Grid>
 
-        <!-- 4 settings -->
+        <!-- 4 debloat -->
+        <Grid x:Name="PageDebloat" Visibility="Collapsed">
+          <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="56,34,56,10" MaxWidth="980">
+              <TextBlock Text="DEBLOAT" Style="{StaticResource Kicker}"/>
+              <TextBlock Text="Remove what you don't need." Style="{StaticResource Display}" Margin="0,4,0,6"/>
+              <TextBlock x:Name="DebSub" Text="Apps that came with Windows, each one optional. Only apps found on this PC are listed. Anything removed can be reinstalled from the Microsoft Store." Style="{StaticResource Lead}" Margin="0,0,0,10"/>
+              <StackPanel x:Name="DebPanel">
+                <TextBlock Text="Looking for preinstalled apps..." Style="{StaticResource Small}" Margin="4,16,0,0"/>
+              </StackPanel>
+              <TextBlock x:Name="DebKept" Style="{StaticResource Small}" Foreground="{StaticResource Faint}" Margin="4,6,0,10" LineHeight="19"/>
+            </StackPanel>
+          </ScrollViewer>
+          <Grid Grid.Row="1" Margin="56,6,56,10">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock x:Name="DebCount" Text="Nothing selected" VerticalAlignment="Center" FontSize="13.5" Foreground="{StaticResource Muted}" MinWidth="160"/>
+            <ProgressBar x:Name="DebProgress" Grid.Column="1" Height="5" Margin="12,0,24,0" Visibility="Hidden"/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal">
+              <Button x:Name="BtnDebNone" Style="{StaticResource Link}" Content="Clear" VerticalAlignment="Center" Margin="0,0,18,0"/>
+              <Button x:Name="BtnDebRemove" Style="{StaticResource Primary}" Content="Remove" IsEnabled="False"/>
+            </StackPanel>
+          </Grid>
+        </Grid>
+
+        <!-- 5 settings -->
         <Grid x:Name="PageSettings" Visibility="Collapsed">
           <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -1121,7 +1308,7 @@ $Xaml = @'
           </Grid>
         </Grid>
 
-        <!-- 5 finish -->
+        <!-- 6 finish -->
         <ScrollViewer x:Name="PageFinish" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="56,34,56,24" MaxWidth="980">
             <TextBlock Text="FINISH" Style="{StaticResource Kicker}"/>
@@ -1134,7 +1321,7 @@ $Xaml = @'
               <Border Style="{StaticResource Sheet}" Padding="24,18">
                 <StackPanel>
                   <TextBlock Text="Report" FontSize="15" FontWeight="SemiBold"/>
-                  <TextBlock Text="One page with your system, drivers, apps, settings and the full log." Style="{StaticResource Small}" Margin="0,4,0,14"/>
+                  <TextBlock Text="One page with your system, drivers, apps, removed apps, settings and the full log." Style="{StaticResource Small}" Margin="0,4,0,14"/>
                   <Button x:Name="BtnReport" Style="{StaticResource Ghost}" Content="Save to desktop" HorizontalAlignment="Left"/>
                   <TextBlock x:Name="ReportState" Style="{StaticResource Small}" Margin="0,8,0,0"/>
                 </StackPanel>
@@ -1202,6 +1389,8 @@ if ($SelfTest) {
   $apps = @((Get-Content (Join-Path $AppRoot 'apps.json') -Raw -Encoding UTF8 | ConvertFrom-Json) | ForEach-Object { $_ })
   "Apps:      $($apps.Count), logos: $(@(Get-ChildItem $IconDir -Filter *.png -ErrorAction SilentlyContinue).Count)"
   "winget:    $(Get-FsWingetPath)"
+  $bloat = Get-FsBloat $BloatList
+  "Debloat:   $($bloat.Count) of $($BloatList.Count) on this PC" + $(if ($bloat.Count) { ': ' + (@($BloatList | Where-Object { $bloat.ContainsKey($_.Key) } | ForEach-Object { $_.Title }) -join ', ') } else { '' })
   "Mode:      admin=$IsAdmin  programdata-copy=$IsInstalledCopy  removable=$IsRemovable"
   $sys = Get-FsSystemInfo
   ''; $sys | Format-List Board, AsusSlug, BiosVersion, Cpu, CpuVendor, MainGpu, Ram, Os
@@ -1274,7 +1463,12 @@ $script:PkgUi       = @{}
 $script:SetUi       = @{}
 $script:Result = @{ AppsOk = (New-Object System.Collections.ArrayList); AppsFail = (New-Object System.Collections.ArrayList)
                     Drivers = (New-Object System.Collections.ArrayList); WuOk = 0; WuFail = 0
-                    Reverted = (New-Object System.Collections.ArrayList); Reboot = $false }
+                    Reverted = (New-Object System.Collections.ArrayList); Reboot = $false
+                    Removed = (New-Object System.Collections.ArrayList); RemoveFail = (New-Object System.Collections.ArrayList) }
+$script:DebFound    = $null   # key -> packages found on this PC (from the last scan)
+$script:DebUi       = @{}
+$script:DebRemoved  = @{}     # keys removed in this session
+$script:DebRunning  = $false
 
 function Show-Log([bool]$Open) {
   $ui.LogDrawer.Visibility = $(if ($Open) { 'Visible' } else { 'Collapsed' })
@@ -1294,7 +1488,7 @@ function Start-FsJob([string]$Name, [scriptblock]$Code, $Arg) {
   [void]$Jobs.Add(@{ Name = $Name; PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() })
   Write-FsLog "Start: $Name" -FileOnly
   # anything that changes the PC opens the log, so every step stays visible
-  if ($Name -in 'apps', 'drv-install', 'wu-install', 'settings', 'bios-dl') { Show-Log $true }
+  if ($Name -in 'apps', 'debloat', 'drv-install', 'wu-install', 'settings', 'bios-dl') { Show-Log $true }
 }
 function Test-FsJob([string]$Name) { @($Jobs | Where-Object { $_.Name -eq $Name }).Count -gt 0 }
 
@@ -1739,6 +1933,110 @@ function Update-SetCount {
   $ui.BtnSetApply.IsEnabled = ($n -gt 0 -and -not (Test-FsJob 'settings'))
 }
 
+# ---------------------------------------------------------------- debloat (list)
+$KeptText = 'Always kept: Microsoft Store, App Installer (winget), Edge, Calculator, Photos, Camera, Notepad, Paint, Snipping Tool, Terminal, Media Player and the Xbox sign-in that games need.'
+
+function Build-Debloat {
+  # keep what the user already switched, so a rescan doesn't undo their choice
+  $prev = @{}
+  foreach ($k in $script:DebUi.Keys) { $prev[$k] = [bool]$script:DebUi[$k].Check.IsChecked }
+  $ui.DebPanel.Children.Clear()
+  $script:DebUi = @{}
+  $found = $script:DebFound
+  $shown = @($BloatList | Where-Object { $found.ContainsKey($_.Key) -or $script:DebRemoved.ContainsKey($_.Key) })
+  if ($shown.Count -eq 0) {
+    $t = New-Text "Nothing to remove: none of the $($BloatList.Count) apps on the list is on this PC." 13.5 $C_OK -Wrap; $t.Margin = Th 4 16 0 6
+    [void]$ui.DebPanel.Children.Add($t)
+  }
+  foreach ($g in $BloatGroups) {
+    $inGroup = @($shown | Where-Object { $_.Group -eq $g })
+    if ($inGroup.Count -eq 0) { continue }
+    $h = New-Text $g.ToUpper() 11.5 $C_FAINT -Bold; $h.Margin = Th 4 18 0 10
+    [void]$ui.DebPanel.Children.Add($h)
+    $sheet = New-Object Windows.Controls.Border; $sheet.Style = $window.FindResource('Sheet')
+    $list = New-Object Windows.Controls.StackPanel; $sheet.Child = $list
+    $i = 0
+    foreach ($d in $inGroup) {
+      $i++
+      $removed = $script:DebRemoved.ContainsKey($d.Key)
+      $f = $found[$d.Key]
+
+      $sp = New-Object Windows.Controls.StackPanel
+      $hd = New-Object Windows.Controls.WrapPanel
+      [void]$hd.Children.Add((New-Text $d.Title 14.5 '#FFFFFF' -Bold))
+      if ($removed) { [void]$hd.Children.Add((New-Tag 'Removed' $C_OK)) }
+      elseif ($d.Caution) { [void]$hd.Children.Add((New-Tag $d.Caution $C_WARN)) }
+      [void]$sp.Children.Add($hd)
+      $ds = New-Text $d.Desc 12.5 $C_MUTED -Wrap; $ds.Margin = Th 0 3 0 0; [void]$sp.Children.Add($ds)
+      $ef = New-Text "If removed: $($d.Effect)" 12.5 $C_MUTED -Wrap; $ef.Margin = Th 0 2 0 0; [void]$sp.Children.Add($ef)
+      # exactly which packages are removed, like the registry values on the settings page
+      $pk = @()
+      if ($f -and @($f.Packages).Count) { $pk += 'App package: ' + (@($f.Packages) -join ', ') }
+      if ($f -and @($f.Prov).Count) { $pk += 'In the Windows image (new user accounts get it): ' + (@($f.Prov) -join ', ') }
+      if ($pk.Count) {
+        $ct = New-Text ($pk -join "`n") 10.5 $C_FAINT -Wrap
+        $ct.FontFamily = New-Object Windows.Media.FontFamily('Cascadia Mono, Consolas'); $ct.Margin = Th 0 6 0 0
+        [void]$sp.Children.Add($ct)
+      }
+      $st = New-Text '' 12 '#DCD3FF' -Wrap; $st.Margin = Th 0 6 0 0; $st.Visibility = 'Collapsed'
+      [void]$sp.Children.Add($st)
+
+      $cb = New-Object Windows.Controls.CheckBox
+      $cb.Style = $window.FindResource('Switch')
+      $cb.Content = $sp
+      $cb.IsChecked = (-not $removed) -and $(if ($prev.ContainsKey($d.Key)) { $prev[$d.Key] } else { [bool]$d.Default })
+      $cb.IsEnabled = $IsAdmin -and -not $removed -and -not $script:DebRunning
+      if (-not $IsAdmin) { $cb.ToolTip = 'Start Baze with administrator rights (Baze.exe) to remove apps.' }
+      $cb.Add_Checked({ Update-DebCount }); $cb.Add_Unchecked({ Update-DebCount })
+
+      $row = New-Object Windows.Controls.StackPanel; $row.Margin = Th 0 16 0 16
+      [void]$row.Children.Add($cb)
+      if ($removed) {
+        # the way back, outside the switch so it stays clickable
+        $lnk = New-Btn 'Get it back from the Microsoft Store' 'Link'; $lnk.HorizontalAlignment = 'Left'; $lnk.Margin = Th 0 8 0 0
+        $lnk.Tag = 'ms-windows-store://search/?query=' + [uri]::EscapeDataString($d.Title)
+        $lnk.Add_Click({ Open-Url $this.Tag })
+        [void]$row.Children.Add($lnk)
+      }
+      [void]$list.Children.Add($row)
+      if ($i -lt $inGroup.Count) { [void]$list.Children.Add((New-Hair)) }
+      $script:DebUi[$d.Key] = @{ Check = $cb; Status = $st; Def = $d }
+    }
+    [void]$ui.DebPanel.Children.Add($sheet)
+  }
+  $missing = @($BloatList | Where-Object { $shown -notcontains $_ } | ForEach-Object { $_.Title })
+  $ui.DebKept.Text = $(if ($missing.Count) { "Not on this PC: $($missing -join ', ').`n" } else { '' }) + $KeptText
+  if (-not $IsAdmin) {
+    $ui.DebSub.Text = 'Apps that came with Windows, each one optional. Removing them needs administrator rights: start Baze with Baze.exe.'
+    $ui.DebSub.Foreground = Br $C_WARN
+  }
+  Update-DebCount
+}
+
+function Update-DebCount {
+  $n = @($script:DebUi.Values | Where-Object { $_.Check.IsChecked -and $_.Check.IsEnabled }).Count
+  $done = $script:Result.Removed.Count
+  $ui.DebCount.Text = if ($n -eq 1) { '1 app selected' } elseif ($n -gt 1) { "$n apps selected" } elseif ($done) { "$done removed" } else { 'Nothing selected' }
+  $ui.BtnDebRemove.Content = if ($n -gt 1) { "Remove $n apps" } else { 'Remove' }
+  $ui.BtnDebRemove.IsEnabled = ($n -gt 0 -and $IsAdmin -and -not $script:DebRunning)
+  $ui.BtnDebNone.IsEnabled = ($n -gt 0 -and -not $script:DebRunning)
+}
+
+function Set-DebState($m) {
+  $u = $script:DebUi[$m.Key]
+  if (-not $u) { return }
+  $u.Status.Visibility = 'Visible'
+  switch ($m.State) {
+    'running' { $u.Status.Text = 'Removing...'; $u.Status.Foreground = Br '#DCD3FF'; return }
+    'ok'      { $u.Status.Text = 'Removed'; $u.Status.Foreground = Br $C_OK
+                [void]$script:Result.Removed.Add($m.Title); $script:DebRemoved[$m.Key] = $true }
+    default   { $u.Status.Text = 'Not completely removed, details are in the log'; $u.Status.Foreground = Br $C_BAD
+                [void]$script:Result.RemoveFail.Add($m.Title) }
+  }
+  $u.Check.IsChecked = $false
+  $ui.DebProgress.Value += 1
+}
+
 # ---------------------------------------------------------------- finish & report
 $RemovalText = if ($IsInstalledCopy) {
   "Deletes the program folder and all temporary files and logs. Apps, drivers and settings stay."
@@ -1791,6 +2089,10 @@ function Update-FinishSummary {
   if ($r.AppsFail.Count) { & $add 'bad' 'Apps' "$($r.AppsOk.Count) installed, $($r.AppsFail.Count) failed" ('Failed: ' + ($r.AppsFail -join ', ') + $(if ($r.AppsOk.Count) { '.  Installed: ' + ($r.AppsOk -join ', ') } else { '' })) }
   elseif ($r.AppsOk.Count) { & $add 'ok' 'Apps' "$($r.AppsOk.Count) installed" ($r.AppsOk -join ', ') }
   else { & $add 'idle' 'Apps' 'None installed' '' }
+
+  if ($r.RemoveFail.Count) { & $add 'warn' 'Debloat' "$($r.Removed.Count) removed, $($r.RemoveFail.Count) not completely" ('Not completely removed: ' + ($r.RemoveFail -join ', ') + $(if ($r.Removed.Count) { '.  Removed: ' + ($r.Removed -join ', ') } else { '' })) }
+  elseif ($r.Removed.Count) { & $add 'ok' 'Debloat' "$($r.Removed.Count) removed" ($r.Removed -join ', ') }
+  else { & $add 'idle' 'Debloat' 'Nothing removed' '' }
 
   $active = @(Get-FsChangedSettings)
   $sd = @()
@@ -1857,6 +2159,9 @@ pre{white-space:pre-wrap;font-family:"Cascadia Mono",Consolas,monospace;font-siz
   [void]$sb.Append("<tr><th>Windows Update drivers</th><td>$($r.WuOk) installed, $($r.WuFail) failed</td></tr>")
   [void]$sb.Append("<tr><th>Apps installed</th><td class='ok'>$(ConvertTo-Html $appTxt)</td></tr>")
   if ($r.AppsFail.Count) { [void]$sb.Append("<tr><th>Apps failed</th><td class='bad'>$(ConvertTo-Html ($r.AppsFail -join ', '))</td></tr>") }
+  $remTxt = if ($r.Removed.Count) { $r.Removed -join ', ' } else { '-' }
+  [void]$sb.Append("<tr><th>Preinstalled apps removed</th><td>$(ConvertTo-Html $remTxt)</td></tr>")
+  if ($r.RemoveFail.Count) { [void]$sb.Append("<tr><th>Not completely removed</th><td class='warn'>$(ConvertTo-Html ($r.RemoveFail -join ', '))</td></tr>") }
   [void]$sb.Append("<tr><th>Settings changed</th><td>$(ConvertTo-Html $setTxt)</td></tr>")
   [void]$sb.Append('</table></div>')
   $log = ''
@@ -1904,7 +2209,7 @@ function Show-UpdateBanner([string]$Title, [string]$Text, [int]$Glyph, [bool]$Cl
 
 function Install-FsUpdate($m) {
   # never swap files while something is changing the PC
-  if ((Test-FsJob 'apps') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings') -or (Test-FsJob 'bios-dl')) {
+  if ((Test-FsJob 'apps') -or (Test-FsJob 'debloat') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings') -or (Test-FsJob 'bios-dl')) {
     Write-FsLog "Update to $($m.Latest) is downloaded but not applied, because an install is running. It is used the next time Baze starts."
     Show-UpdateBanner "B$([char]0x039B)ZE $($m.Latest) is ready" 'It is installed the next time you start Baze, because an install is running right now.' 0xE896 $true
     return
@@ -2027,6 +2332,18 @@ function Invoke-FsMessage($m) {
       foreach ($c in $Cards.Values) { if ($c.Status.Foreground.ToString() -ne (Br $C_OK).ToString()) { $c.Toggle.IsEnabled = $true } }
       $ui.BtnInstall.IsEnabled = $false
     }
+    'deb-scan'  {
+      if ($m.Error) { Write-FsLog "Looking for preinstalled apps failed: $($m.Error)" }
+      $script:DebFound = $m.Found
+      Build-Debloat
+    }
+    'deb-item'  { Set-DebState $m }
+    'deb-done'  {
+      $script:DebRunning = $false
+      $ui.DebProgress.Visibility = 'Hidden'
+      Write-FsLog 'Checking preinstalled apps again...'
+      Start-FsJob 'deb-scan' $JobBloatScan $BloatList
+    }
     'set-done'  {
       if ($m.Mode -eq 'revert') {
         if ($m.Ok) { [void]$script:Result.Reverted.Add($m.Title); $script:SetBackup.Remove($m.Key) }
@@ -2076,7 +2393,7 @@ $timer.Add_Tick({
 })
 
 # ---------------------------------------------------------------- events
-$Pages = @{ Overview = $ui.PageOverview; Drivers = $ui.PageDrivers; Apps = $ui.PageApps; Settings = $ui.PageSettings; Finish = $ui.PageFinish }
+$Pages = @{ Overview = $ui.PageOverview; Drivers = $ui.PageDrivers; Apps = $ui.PageApps; Debloat = $ui.PageDebloat; Settings = $ui.PageSettings; Finish = $ui.PageFinish }
 foreach ($pg in $Pages.Values) { [Windows.Controls.Grid]::SetRow($pg, 1) }   # row 0 is the update notice
 $ui.BtnUpdateClose.Add_Click({ $ui.UpdateBanner.Visibility = 'Collapsed' })
 function Show-Page([string]$Page) { foreach ($k in $Pages.Keys) { $Pages[$k].Visibility = $(if ($k -eq $Page) { 'Visible' } else { 'Collapsed' }) } }
@@ -2085,6 +2402,10 @@ $ui.NavDrivers.Add_Checked({ Show-Page 'Drivers' })
 $ui.NavApps.Add_Checked({
   Show-Page 'Apps'
   if (-not $script:WingetPath -and -not (Test-FsJob 'winget')) { Start-FsJob 'winget' $JobWinget @($Cards.Values | ForEach-Object { @{ Id = $_.App.Id; Name = $_.App.Name } }) }
+})
+$ui.NavDebloat.Add_Checked({
+  Show-Page 'Debloat'
+  if ($null -eq $script:DebFound -and -not (Test-FsJob 'deb-scan')) { Start-FsJob 'deb-scan' $JobBloatScan $BloatList }
 })
 $ui.NavSettings.Add_Checked({ Show-Page 'Settings' })
 $ui.NavFinish.Add_Checked({ Show-Page 'Finish'; Update-FinishSummary })
@@ -2132,6 +2453,25 @@ $ui.BtnInstall.Add_Click({
   Start-FsJob 'apps' $JobApps @{ Winget = $script:WingetPath; Apps = $sel }
 })
 
+$ui.BtnDebNone.Add_Click({ foreach ($u in $script:DebUi.Values) { if ($u.Check.IsEnabled) { $u.Check.IsChecked = $false } } })
+$ui.BtnDebRemove.Add_Click({
+  $sel = @($script:DebUi.Values | Where-Object { $_.Check.IsChecked -and $_.Check.IsEnabled } | ForEach-Object { $_.Def })
+  if ($sel.Count -eq 0) { return }
+  $names = ($sel | ForEach-Object { "   $([char]0x2022) $($_.Title)" }) -join "`n"
+  $q = [Windows.MessageBox]::Show("Remove these apps for every user on this PC?`n`n$names`n`nYou can reinstall them from the Microsoft Store at any time.", 'Baze', 'YesNo', 'Question')
+  if ($q -ne 'Yes') { return }
+  $script:DebRunning = $true
+  foreach ($u in $script:DebUi.Values) { $u.Check.IsEnabled = $false }
+  foreach ($d in $sel) { $u = $script:DebUi[$d.Key]; $u.Status.Visibility = 'Visible'; $u.Status.Text = 'Waiting...'; $u.Status.Foreground = Br $C_FAINT }
+  $ui.DebProgress.Maximum = $sel.Count
+  $ui.DebProgress.Value = 0
+  $ui.DebProgress.Visibility = 'Visible'
+  $ui.BtnDebRemove.IsEnabled = $false
+  $ui.BtnDebNone.IsEnabled = $false
+  $ui.DebCount.Text = "Removing $($sel.Count) app(s)..."
+  Start-FsJob 'debloat' $JobDebloat @{ Items = @($sel | ForEach-Object { @{ Key = $_.Key; Title = $_.Title; Match = $_.Match } }) }
+})
+
 $ui.BtnSetApply.Add_Click({
   $sel = @(foreach ($c in (Get-FsSettingChanges)) {
     $d = $c.Def
@@ -2161,7 +2501,7 @@ $ui.BtnLogToggle.Add_Click({ Show-Log ($ui.LogDrawer.Visibility -ne 'Visible') }
 $script:ForceClose = $false
 $window.Add_Closing({
   param($s, $e)
-  if (-not $script:ForceClose -and ((Test-FsJob 'apps') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings'))) {
+  if (-not $script:ForceClose -and ((Test-FsJob 'apps') -or (Test-FsJob 'debloat') -or (Test-FsJob 'drv-install') -or (Test-FsJob 'wu-install') -or (Test-FsJob 'settings'))) {
     $r = [Windows.MessageBox]::Show('Installs are still running. Close anyway?', 'Baze', 'YesNo', 'Warning')
     if ($r -ne 'Yes') { $e.Cancel = $true }
   }
@@ -2261,6 +2601,7 @@ $window.Add_ContentRendered({
       Start-FsJob 'update' $JobUpdate @{ Current = $Version; Repo = $UpdateRepo; Script = (Join-Path $AppRoot 'Baze.ps1') }
     }
     Start-FsJob 'scan' $JobScan $null
+    Start-FsJob 'deb-scan' $JobBloatScan $BloatList
     Start-FsJob 'winget' $JobWinget @($Cards.Values | ForEach-Object { @{ Id = $_.App.Id; Name = $_.App.Name } })
   })
   $kick.Start()
@@ -2274,7 +2615,7 @@ $ui.ModeText.ToolTip = $AppRoot
 $script:LogBox = $ui.LogBox
 $script:ActNow = $ui.ActNow
 # step rail numbers as centred shapes, coloured like the step label (white when active, muted otherwise)
-foreach ($nav in 'NavOverview', 'NavDrivers', 'NavApps', 'NavSettings', 'NavFinish') {
+foreach ($nav in 'NavOverview', 'NavDrivers', 'NavApps', 'NavDebloat', 'NavSettings', 'NavFinish') {
   $rb = $ui[$nav]
   $g = New-Glyph ([string]$rb.Tag) 9
   $bind = New-Object Windows.Data.Binding('Foreground')
@@ -2321,7 +2662,7 @@ if ($Snapshot) {
   $snap.Interval = [TimeSpan]::FromSeconds(50)
   $snap.Add_Tick({
     $snap.Stop()
-    foreach ($pg in @(@('NavOverview', 'page1'), @('NavDrivers', 'page2'), @('NavApps', 'page3'), @('NavApps', 'page3-log'), @('NavSettings', 'page4'), @('NavFinish', 'page5'))) {
+    foreach ($pg in @(@('NavOverview', 'page1'), @('NavDrivers', 'page2'), @('NavApps', 'page3'), @('NavApps', 'page3-log'), @('NavDebloat', 'page4'), @('NavSettings', 'page5'), @('NavFinish', 'page6'))) {
       $ui[$pg[0]].IsChecked = $true
       Show-Log ($pg[1] -eq 'page3-log')
       $window.Dispatcher.Invoke([action] {}, [Windows.Threading.DispatcherPriority]::Background)
