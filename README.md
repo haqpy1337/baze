@@ -2,7 +2,7 @@
 
 <h1 align="center">BΛZE</h1>
 
-<p align="center">Base setup for a fresh Windows PC &middot; version 1.1</p>
+<p align="center">Base setup for a fresh Windows PC &middot; version 1.2</p>
 
 *Written BΛZE, said and typed "Baze": file names, folders and the repository use the plain spelling.*
 
@@ -17,7 +17,7 @@ From version 1.1 on, Baze updates itself on start: you only download it once.
 The `.sha256` file next to it lets you check the download:
 
 ```powershell
-Get-FileHash .\Baze-1.1.zip -Algorithm SHA256
+Get-FileHash .\Baze-1.2.zip -Algorithm SHA256
 ```
 
 ## Files

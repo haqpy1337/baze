@@ -15,7 +15,7 @@ param(
 if ($Snapshot) { $NoElevate = $true }
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.1'
+$Version = '1.2'
 $AppRoot = $PSScriptRoot
 $UpdateRepo = 'haqpy1337/baze'   # releases are taken from here (GitHub)
 
@@ -495,6 +495,8 @@ $JobApps = {
     $log = Join-Path $WorkDir ('winget_' + ($a.Id -replace '[^\w\.-]', '_') + '.log')
     $wargs = @('install', '--id', $a.Id, '--exact', '--source', $a.Source, '--silent',
                '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+    # some packages (e.g. Battle.net) refuse to install without a target folder
+    if ($a.Location) { $wargs += @('--location', ('"{0}"' -f [Environment]::ExpandEnvironmentVariables($a.Location))) }
     Send-Log "   Command: winget $($wargs -join ' ')"
     try {
       $p = Start-Process -FilePath $Arg.Winget -ArgumentList $wargs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log
@@ -506,6 +508,7 @@ $JobApps = {
       -1978335189 { 'already' }   # 0x8A15002B: no applicable update
       -1978335135 { 'already' }   # 0x8A150061: already installed
       -1978335212 { 'notfound' }  # 0x8A150014: package not found
+      # 0x8A15005F (-1978335137): the package needs an install location -> set "Location" in apps.json
       default     { 'fail' }
     }
     $Q.Enqueue(@{ T = 'app'; Id = $a.Id; State = $state; Code = $code; Log = $log })
@@ -917,6 +920,8 @@ $Xaml = @'
 
       <!-- pages -->
       <Grid Grid.Row="1">
+        <!-- row 0: the pages; row 1: the log drawer, which pushes the page up instead of covering it -->
+        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <!-- 1 overview -->
         <ScrollViewer x:Name="PageOverview" VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="56,34,56,24" MaxWidth="980">
@@ -1061,7 +1066,7 @@ $Xaml = @'
         </ScrollViewer>
 
         <!-- log drawer, opens above the status line -->
-        <Border x:Name="LogDrawer" Style="{StaticResource Sheet}" VerticalAlignment="Bottom" Margin="26,0,26,8" Padding="18,12" Height="170" Visibility="Collapsed">
+        <Border x:Name="LogDrawer" Grid.Row="1" Style="{StaticResource Sheet}" Margin="26,4,26,8" Padding="18,12" Height="170" Visibility="Collapsed">
           <TextBox x:Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
                    Foreground="#DCD6F2" FontFamily="Cascadia Mono, Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto"
                    HorizontalScrollBarVisibility="Disabled" TextWrapping="Wrap"/>
@@ -1992,7 +1997,7 @@ $ui.BtnWuInstall.Add_Click({
 $ui.BtnSelectNone.Add_Click({ foreach ($c in $Cards.Values) { if ($c.Toggle.IsEnabled) { $c.Toggle.IsChecked = $false } } })
 $ui.BtnInstall.Add_Click({
   $sel = @($Cards.Values | Where-Object { $_.Toggle.IsChecked -and $_.Toggle.IsEnabled } |
-    ForEach-Object { @{ Id = $_.App.Id; Source = $_.App.Source; Name = $_.App.Name } })
+    ForEach-Object { @{ Id = $_.App.Id; Source = $_.App.Source; Name = $_.App.Name; Location = $_.App.Location } })
   if ($sel.Count -eq 0) { return }
   $script:AppsRunning = $true
   foreach ($c in $Cards.Values) { $c.Toggle.IsEnabled = $false }
@@ -2192,8 +2197,9 @@ if ($Snapshot) {
   $snap.Interval = [TimeSpan]::FromSeconds(50)
   $snap.Add_Tick({
     $snap.Stop()
-    foreach ($pg in @(@('NavOverview', 'page1'), @('NavDrivers', 'page2'), @('NavApps', 'page3'), @('NavSettings', 'page4'), @('NavFinish', 'page5'))) {
+    foreach ($pg in @(@('NavOverview', 'page1'), @('NavDrivers', 'page2'), @('NavApps', 'page3'), @('NavApps', 'page3-log'), @('NavSettings', 'page4'), @('NavFinish', 'page5'))) {
       $ui[$pg[0]].IsChecked = $true
+      Show-Log ($pg[1] -eq 'page3-log')
       $window.Dispatcher.Invoke([action] {}, [Windows.Threading.DispatcherPriority]::Background)
       $window.UpdateLayout()
       $root = $ui.Frame

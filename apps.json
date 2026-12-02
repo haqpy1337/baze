@@ -14,7 +14,7 @@
   {"Name":"Epic Games","Id":"EpicGames.EpicGamesLauncher","IconFx":"invert","Source":"winget","Category":"Gaming","IconUrl":"https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/epic-games.png"},
   {"Name":"EA app","Id":"ElectronicArts.EADesktop","Source":"winget","Category":"Gaming","IconUrl":"https://cdn.jsdelivr.net/gh/selfhst/icons/png/electronic-arts.png"},
   {"Name":"Ubisoft Connect","Id":"Ubisoft.Connect","IconFx":"light","Source":"winget","Category":"Gaming","IconUrl":"https://en.wikipedia.org/wiki/Special:FilePath/Ubisoft_logo.svg?width=512"},
-  {"Name":"Battle.net","Id":"Blizzard.BattleNet","IconFx":"light","Source":"winget","Category":"Gaming","IconUrl":"https://en.wikipedia.org/wiki/Special:FilePath/Battle.net_logo.svg?width=512"},
+  {"Name":"Battle.net","Id":"Blizzard.BattleNet","Location":"%ProgramFiles(x86)%\\Battle.net","IconFx":"light","Source":"winget","Category":"Gaming","IconUrl":"https://en.wikipedia.org/wiki/Special:FilePath/Battle.net_logo.svg?width=512"},
   {"Name":"GOG GALAXY","Id":"GOG.Galaxy","IconFx":"light","Source":"winget","Category":"Gaming","IconUrl":"https://en.wikipedia.org/wiki/Special:FilePath/GOG.com_logo_no_URL.svg?width=512"},
   {"Name":"Rockstar Launcher","Id":"RockstarGames.Launcher","Source":"winget","Category":"Gaming","IconUrl":"https://en.wikipedia.org/wiki/Special:FilePath/Rockstar_Games_Logo.svg?width=512"},
   {"Name":"Xbox","Id":"9MV0B5HZVK9Z","Source":"msstore","Category":"Gaming","IconUrl":"https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/xbox.png"},
