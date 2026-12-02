@@ -15,14 +15,15 @@ param(
 if ($Snapshot) { $NoElevate = $true }
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.3'
+$Version = '1.4'
 $AppRoot = $PSScriptRoot
 $UpdateRepo = 'haqpy1337/baze'   # releases are taken from here (GitHub)
 # shown in the "Updated" notice after a self-update - keep it short and for users
 $WhatsNew = @(
-  'You now clearly see when Baze updates itself, and what changed'
-  'Battle.net installs again'
-  'The log no longer covers the page'
+  'New Debloat page: remove preinstalled apps one by one, each with an explanation'
+  'Updates for apps already on your PC, right on the Apps page'
+  'Drivers and BIOS for MSI boards'
+  'ASUS driver installs run silently and can no longer hang'
 )
 
 # ---------------------------------------------------------------- admin rights
