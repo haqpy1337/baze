@@ -37,11 +37,11 @@ Get-FileHash .\Baze-1.3.zip -Algorithm SHA256
 
 ## Pages
 
-1. **Overview** - motherboard, BIOS, CPU, graphics, memory, Windows. BIOS check for ASUS boards
+1. **Overview** - motherboard, BIOS, CPU, graphics, memory, Windows. BIOS check for ASUS and MSI boards
    (compares with the latest version, downloads it on request and verifies the SHA-256 hash).
 2. **Drivers** - a checklist in a sensible order (chipset, Wi-Fi, Bluetooth, Ethernet, audio,
-   USB-C, graphics). On ASUS boards the right package is downloaded from ASUS, checked against its
-   SHA-256 hash, unpacked and the ASUS installer is started. Other brands get a link to the driver page.
+   USB-C, graphics). On ASUS and MSI boards the right package is downloaded from the board maker, checked
+   against its SHA-256 hash, unpacked and the vendor's installer is started. Other brands get a link to the driver page.
    Extra drivers can be searched for via Windows Update.
 3. **Apps** - pick apps by logo; apps that are already installed are detected. Below the apps,
    **Updates** lists newer versions of everything winget knows on this PC (also apps Baze didn't
@@ -77,10 +77,10 @@ Logs are kept in `%TEMP%\Baze` while Baze is in use.
 
 ## Limits
 
-- Direct driver and BIOS downloads only work for ASUS boards so far. They use the web API behind
-  the ASUS support pages, which is not officially documented and may change. Every download is
-  checked against the SHA-256 hash ASUS publishes, and the ASUS installers run visibly so you can
-  confirm each step.
+- Direct driver and BIOS downloads only work for ASUS and MSI boards so far. They use the web APIs
+  behind the ASUS and MSI support pages, which are not officially documented and may change. Every
+  download is checked against the SHA-256 hash the board maker publishes, and the installers run
+  visibly so you can confirm each step.
 - The glass effect needs Windows 10 or 11; otherwise a solid background is used.
 - `Baze.exe` is not code-signed yet, so Windows may show a SmartScreen warning when it was downloaded
   from the internet (choose *More info* > *Run anyway*). Started from a USB stick or via `autounattend.xml`,
@@ -98,8 +98,8 @@ has been applied for; details, team roles and the privacy policy are in
 
 ## Privacy
 
-Baze has no telemetry and uploads nothing. It only contacts GitHub (update check), ASUS (driver and
-BIOS lookup on ASUS boards), winget / the Microsoft Store and Windows Update. See the
+Baze has no telemetry and uploads nothing. It only contacts GitHub (update check), ASUS or MSI (driver and
+BIOS lookup on boards from those makers), winget / the Microsoft Store and Windows Update. See the
 [privacy policy](CODE_SIGNING_POLICY.md#privacy-policy) for exactly what is sent.
 
 ## Trademarks
