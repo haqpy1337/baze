@@ -43,7 +43,9 @@ Get-FileHash .\Baze-1.3.zip -Algorithm SHA256
    USB-C, graphics). On ASUS boards the right package is downloaded from ASUS, checked against its
    SHA-256 hash, unpacked and the ASUS installer is started. Other brands get a link to the driver page.
    Extra drivers can be searched for via Windows Update.
-3. **Apps** - pick apps by logo; apps that are already installed are detected.
+3. **Apps** - pick apps by logo; apps that are already installed are detected. Below the apps,
+   **Updates** lists newer versions of everything winget knows on this PC (also apps Baze didn't
+   install), checked automatically once winget is ready; update all of them or just the ones you pick.
 4. **Windows settings** - each one optional, showing the exact registry value it changes.
    Each switch shows the current state; switching one off restores the Windows default.
 5. **Finish** - summary, HTML report on the desktop, self-removal and an optional restart.
@@ -58,7 +60,7 @@ Windows install stick (see the notes inside the XML file if Rufus already create
 ## Development
 
 ```powershell
-powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -SelfTest            # detection + driver plan, no window
+powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -SelfTest            # detection, driver plan and app updates, no window
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -NoElevate           # window without admin rights
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -NoUpdate            # don't look for a newer release
 powershell -STA -ExecutionPolicy Bypass -File .\Baze.ps1 -Snapshot .\shots    # render every page off-screen as PNG
@@ -76,6 +78,9 @@ Logs are kept in `%TEMP%\Baze` while Baze is in use.
 - `Baze.exe` is not code-signed yet, so Windows may show a SmartScreen warning when it was downloaded
   from the internet (choose *More info* > *Run anyway*). Started from a USB stick or via `autounattend.xml`,
   there is no warning. Code signing through the SignPath Foundation is planned.
+- winget has no machine-readable output for `winget upgrade`, so Baze reads its table by column
+  position. Packages whose ID winget shortens in that table (very long IDs) are shown but can't be
+  selected; update those with `winget upgrade --name "<name>"`. Pinned packages are left out.
 - The Riot Client is installed through the official VALORANT package (there is no standalone one in winget).
 
 ## Code signing policy
